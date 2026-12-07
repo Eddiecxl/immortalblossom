@@ -1,4 +1,5 @@
 import { retryAfterMs } from '../ai-errors.js';
+export const GAMEPLAY_AUTHOR_TIMEOUT_MS = 12000;
 
 export function retryDelay(response, data = {}, now = Date.now()) {
   return Math.max(1000, retryAfterMs(response, data, 30000, now));
@@ -37,7 +38,7 @@ export function createRequestGate({clock = Date.now, interval = () => 8000, wait
   return {
     remaining: (key = 'default') => remaining(key),
     reset: (key = 'default') => cooldowns.delete(key),
-    async run(task, signal, key = 'default') {
+    async run(task, signal, key = 'default', { maxWaitMs = Infinity } = {}) {
       if (signal?.aborted) throw cancellationError(signal);
       if (busy) {
         notify({busy: true, phase: 'busy', code: 'AI_BUSY', ms: 0});
@@ -46,6 +47,8 @@ export function createRequestGate({clock = Date.now, interval = () => 8000, wait
       busy = true;
       try {
         const ms = remaining(key);
+        if (ms > maxWaitMs)
+          throw Object.assign(new Error('叙事服务仍在等待可用请求，当前回合由命簿接住。'),{code:'AI_FOREGROUND_WAIT'});
         if (ms > 0) {
           if(ms>12000)throw Object.assign(new Error('云端额度暂未恢复；输入已保留，可先进行能由命簿直接结算的操作。'),{code:cooldowns.get(key)?.code||'AI_RATE_LIMITED',status:429,retryAfterMs:ms});
           notify({busy: true, phase: 'cooldown', code: cooldowns.get(key)?.code, ms});

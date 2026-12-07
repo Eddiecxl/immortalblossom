@@ -1,10 +1,12 @@
 import { migrateGameState } from './game-state.js';
 import { parseNarration,parseWorldPlanProposal } from './ai-client.js';
-import { normalizePlayerTurnInput, serializePlayerTurn, injectExactPlayerSpeech, stripExactPlayerSpeechEcho, hasInventedPlayerDialogue } from './player-turn.js';
+import { normalizePlayerTurnInput, serializePlayerTurn, injectExactPlayerSpeech, stripExactPlayerSpeechEcho,
+  hasInventedPlayerDialogue, realityStatementForTurn, validateRealityInputLength, readExactPlayerTurnInput,
+  validateExactPlayerInput, exactPlayerBlocks, playerInputExcerpt } from './player-turn.js';
 import { advanceAstraWorld } from './astra-scheduler.js';
 import { compileAstraContext } from './astra-context.js';
 import { validateAstraNarration,preparePlayableNarration } from './astra-validator.js';
-import { applyRealityMutation, planRealityMutation } from './astra-reality.js';
+import { applyRealityMutation, planKnownRealityEffect, planRealityMutation } from './astra-reality.js';
 import { checkTerminalWorld } from './astra-terminal.js';
 import { reconcileQuestArcs, acceptQuestArc } from './astra-quests.js';
 import { ITEM_TEMPLATES } from './astra-content.js';
@@ -16,10 +18,10 @@ import { buildAstraLocalMessages } from './astra-local-prompt.js';
 import { compactNarrativePacket } from './astra-narrative-budget.js';
 import { sceneAffordances } from './astra-affordances.js';
 import { worldPlanPrompt } from './astra-plan-prompt.js';
-import { applyWorldPlan, settleWorldRules } from './astra-operations.js';
+import { applyWorldPlan, MAX_WORLD_PLAN_CHARS, MAX_WORLD_PLAN_OPERATIONS, settleWorldRules } from './astra-operations.js';
 import { ensureSimulation, captureWorldChanges, propagateCausality, assessIntent, companionNotification, isSpeculativeInput } from './astra-causality.js';
 import {NARRATIVE_STYLE_RULES,injuryNotice,realityOutcomeText} from './astra-narrative-style.js';
-import {explicitRealityStatement} from './astra-reality-intent.js';
+import { assertRealityPlanCoverage, realityClauseEffectText, realityPlanClauses } from './astra-reality-intent.js';
 import {selectAstraHandoff} from './astra-handoff.js';
 import {beginPlayerSceneTurn,rememberPlayerScene,reconcilePlayerScene,ensureSceneResident} from './astra-player-scene.js';
 import {describeSceneImpact,conciseEngineAftermath} from './astra-scene-impact.js';
@@ -34,6 +36,9 @@ import {realityAuthorMessages} from './astra-reality-prompt.js';
 import {pendingAftermath} from './astra-aftermath.js';
 import {compileLocalInteraction} from './astra-local-interaction.js';
 import {rememberSceneChoices,SCENE_CHOICES_PROMPT} from './astra-choices.js';
+import { settleOpenAction } from './astra-open-action.js';
+import { settleOpenRealityLaw } from './astra-open-law.js';
+import { GAMEPLAY_AUTHOR_TIMEOUT_MS } from './beta4/request-gate.js';
 
 const clean = (value, max = 2000) => String(value ?? '').replace(/[\u0000-\u001f]/gu, ' ').trim().slice(0, max);
 let localModelNamePromise;
@@ -65,12 +70,11 @@ const questVerbs = {
   'carry-warning': /送达警报|传达警告/u
 };
 
-function mechanicalAction(world, input, narrativePolicy) {
-  const action = clean(input.action, 1800);
-  const speech = clean(input.speech, 1200);
-  const statement = input.invocation===true&&action?'言出法随：'+action.replace(/^言出法随\s*[:：]?\s*/u,'').replace(/[？?]+$/u,'')
-    :explicitRealityStatement(action) || explicitRealityStatement(speech);
+function mechanicalAction(world, input, narrativePolicy, exactInput=false) {
+  const statement = realityStatementForTurn(input);
   if (statement) return { type: 'reality', statement };
+  if (exactInput && input.action.length > 1800) return {type:'speech',minutes:input.speech?5:10};
+  const action = clean(input.action, 1800);
   if (action && (isSpeculativeInput(action) || /[‘'『《]/u.test(action)))
     return { type: 'speech', minutes: 5 };
   // Referring to, quoting or declining the power does not execute its embedded verbs.
@@ -120,9 +124,44 @@ function mechanicalAction(world, input, narrativePolicy) {
 export function canResolveAstraTurnLocally(state,input){
  if(!state?.astraWorld)return false;
  try{const action=mechanicalAction(state.astraWorld,normalizePlayerTurnInput(input));
-  if(action.type==='reality')return Boolean(compileLocalInteraction(state.astraWorld,action.statement)||planRealityMutation(state.astraWorld,action.statement));
+  if(action.type==='reality')return !validateRealityInputLength(action.statement)
+    && Boolean(localRealityPlan(state.astraWorld,action.statement,realityPlanClauses(action.statement)));
   return ['attack','train','use_inventory','wait','travel'].includes(action.type)&&(!input.speech||['attack','train','use_inventory'].includes(action.type));
  }catch{return false;}
+}
+function localRealityPlan(world,statement,clauses){
+  const localStatement = statement.replace(/[？?]+$/u, '');
+  const interaction = compileLocalInteraction(world,localStatement);
+  if(interaction && interaction.operations.length <= MAX_WORLD_PLAN_OPERATIONS
+    && JSON.stringify({operations:interaction.operations}).length <= MAX_WORLD_PLAN_CHARS)
+    return interaction;
+  const plan = planRealityMutation(world,localStatement);
+  if (plan.type === 'compound' || !clauses.length && !['kill_npc','resurrect_npc','numeric_mutation'].includes(plan.type))
+    return plan;
+  return planKnownRealityEffect(world,localStatement.replace(/^言出法随：/u,'').replace(/[，,。；;！!\s]+$/u,''));
+}
+
+function blockedAttempt(action, error) {
+  if (error?.constructor !== Error) throw error;
+  return { kind:action, executed:false, reason:error.message };
+}
+
+function applyKnownPartsOfOpenLaw(world, statement, clauses, turnId) {
+  // A clause inside a wider conditional is not an unconditional typed operation.
+  if (clauses.length < 2 || /如果|假如|除非|只要|只有|只在|每当|一旦|当.+(?:时|才)/u.test(statement))
+    return {world, knownEffectCount:0};
+  const id = `${turnId}:known-law`;
+  const effects = clauses.flatMap(clause => {
+    const plan = planKnownRealityEffect(world, realityClauseEffectText(clause.text));
+    return plan ? [{ ...plan, id:`${id}:${clause.id}` }] : [];
+  });
+  if (!effects.length) return {world, knownEffectCount:0};
+  try {
+    return { world:applyRealityMutation(world,{type:'compound',id,request:statement,effects}), knownEffectCount:effects.length };
+  } catch (error) {
+    if (error?.constructor !== Error) throw error;
+    return {world, knownEffectCount:0};
+  }
 }
 function settledRealityBlocks(before,after){
  const experiences=Object.values(after.simulation?.experiences||{}).filter(e=>!before.simulation?.experiences?.[e.id]);
@@ -131,6 +170,18 @@ function settledRealityBlocks(before,after){
  const created=Object.values(after.items).filter(item=>!before.items[item.id]&&item.ownerId===after.player.id&&!item.destroyed);
  if(created.length)blocks.push({type:'narr',text:`${created.map(item=>item.name).join('、')}已经出现在我的行囊里，可以打开行囊查看和使用。`});
  return blocks.length?blocks:[{type:'narr',text:'敕令落定，所指的变化已成为此世的事实。眼前的人与事，将从这份改变继续。'}];
+}
+
+function privateCompanionBeat(before,world,impact,turnId) {
+  if (!impact || !world.player.alive || world.terminal?.ended) return null;
+  let text;
+  if (impact.beforeRealm?.id !== impact.afterRealm?.id && impact.afterRealm?.name)
+    text = `这回确实踏进${impact.afterRealm.name}了。我感觉得到，你体内运气的路子已经变了。`;
+  else if (impact.kinds?.includes('teleport') && impact.destination)
+    text = `落脚了。这里是${impact.destination.name}，我跟过来了。`;
+  else if (!before.player.invincible && world.player.invincible)
+    text = '我感觉到那道护身法则落下了。以后你真挨了重的，我会留意它怎么护住你。';
+  return text ? {type:'sys',text,sourceId:turnId} : null;
 }
 function settleOrdinaryAction(world, action, turnId) {
   if (action.type === 'accept_quest') acceptQuestArc(world, action.questId);
@@ -156,19 +207,20 @@ function settleOrdinaryAction(world, action, turnId) {
   checkTerminalWorld(world);
 }
 
-function recordHeardSpeech(world, speech, targetId = null) {
-  const spoken = clean(speech, 1200);
+function recordHeardSpeech(world, speech, targetId = null, sourceId = null) {
+  const spoken = clean(speech, sourceId ? 48000 : 1200);
   if (!spoken) return;
   const present = Object.values(world.characters || {}).filter(npc => !world.player.travel && npc.alive && !npc.travel && npc.locationId === world.player.locationId);
   const addressed = present.filter(npc => spoken.includes(npc.name));
   const focus = present.find(npc => npc.id === targetId);
   const witnesses = addressed.length ? addressed : focus
     ? [focus, ...present.filter(npc => npc.id !== focus.id).slice(0, 4)] : present.slice(0, 5);
+  const excerpt = spoken.length <= 120 ? spoken : sourceId ? spoken.slice(0,64)+'…'+spoken.slice(-55) : spoken.slice(0,120);
   for (const npc of witnesses) {
     npc.memories ||= [];
     const id = `memory:heard:${world.minute}:${world.history.length}:${npc.id}`;
     npc.memories.push({ id, minute: world.minute, locationId: world.player.locationId,
-      summary: `玩家说过：“${spoken.slice(0, 120)}”`, source: 'player-speech' });
+      summary: `玩家说过：“${excerpt}”`, source: 'player-speech', ...(sourceId ? {sourceId} : {}) });
     npc.memories = npc.memories.slice(-40);
     npc.knowledge ||= [];
     npc.knowledge.push(id);
@@ -179,7 +231,7 @@ function recordHeardSpeech(world, speech, targetId = null) {
   }
   world.history.push({ id: `speech:${world.minute}:${world.history.length}`, type: 'player_speech',
     minute: world.minute, locationId: world.player.locationId, actors: witnesses.map(npc => npc.id),
-    summary: `玩家在场说话；${witnesses.length}人听见。`, playerWitnessed: true });
+    summary: `玩家在场说话；${witnesses.length}人听见。`, playerWitnessed: true, ...(sourceId ? {sourceId} : {}) });
 }
 
 export function projectAstraWorld(source, world,{advanceTurn=true}={}) {
@@ -227,27 +279,61 @@ function asError(error, input, transactionId, state) {
 
 export async function runAstraWorldTurn({ source, input, settings = {}, transactionId, signal, onProgress = () => {},
   aiClient, transcriptStore, stateStore, now = () => Date.now() }) {
-  const turnInput = normalizePlayerTurnInput(input);
-  const rawInput = serializePlayerTurn(turnInput);
+  const exactInput = settings.exactPlayerInput === true;
+  const original = exactInput ? readExactPlayerTurnInput(input) : normalizePlayerTurnInput(input);
+  const turnInput = exactInput ? normalizePlayerTurnInput(original,{preserveLength:true}) : original;
+  const rawInput = serializePlayerTurn(original,{exact:exactInput});
   const txId = clean(transactionId || globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}`, 100);
   const mode = source?.mode === 'v13' ? 'v13' : 'ai';
+  const openInput = settings.openInputOutcomes === true;
   let state = source;
   try {
+    const inputError = exactInput && validateExactPlayerInput(original);
+    if (inputError) throw Object.assign(new Error(inputError),{code:'PLAYER_INPUT_TOO_LONG'});
     if (signal?.aborted) throw new Error('本回合已取消。');
     state = migrateGameState(source, mode);
     if (state.transactionJournal) {
+      const savedTurn = state.transactionJournal.turn;
       if (!stateStore?.recoverPendingTurn) throw new Error('上一回合待恢复，请重新读取自动存档。');
       state = await stateStore.recoverPendingTurn(mode, state, transcriptStore);
+      if ((savedTurn.reality || openInput) && savedTurn.id === txId && savedTurn.userText === rawInput)
+        return { ok:true, state, blocks:savedTurn.blocks, turn:savedTurn, recovered:true };
     }
-    if (state.astraWorld.terminal?.ended || !state.astraWorld.player.alive) throw new Error('此世已经终结。');
+    let action;
+    try { action = mechanicalAction(state.astraWorld, turnInput,settings.narrativePolicy,exactInput); }
+    catch (error) {
+      if (!openInput || !turnInput.action) throw error;
+      action = {type:'speech',minutes:1,attempt:blockedAttempt('action',error)};
+    }
+    const reality = action.type === 'reality';
+    const lengthError = reality && validateRealityInputLength(action.statement);
+    if (lengthError && (!exactInput || !openInput)) throw Object.assign(new Error(lengthError), { code: 'REALITY_INPUT_TOO_LONG' });
+    const clauses = reality ? realityPlanClauses(action.statement) : [];
     const recent = await transcriptStore.recentTurns(state.journeyId, 6);
+    const existing = (reality || openInput) && recent.find(turn => turn.id === txId && turn.userText === rawInput);
+    if (existing) return { ok:true, state, blocks:existing.blocks, turn:existing, recovered:true };
+    if (state.astraWorld.terminal?.ended || !state.astraWorld.player.alive) throw new Error('此世已经终结。');
     const previousCausalIds = new Set(Object.keys(state.astraWorld.simulation?.events || {}));
-    const action = mechanicalAction(state.astraWorld, turnInput,settings.narrativePolicy);
     if(settings.fastDialogue&&action.type==='speech'&&turnInput.speech&&!turnInput.action)action.minutes=1;
     let knownRealityPlan = null;
-    if (action.type === 'reality') {
-      try { knownRealityPlan = compileLocalInteraction(state.astraWorld,action.statement)||planRealityMutation(state.astraWorld, action.statement); }
-      catch { action.minutes = 1; }
+    let localRealityWorld;
+    const oversizedPlan = reality && clauses.length > MAX_WORLD_PLAN_OPERATIONS;
+    if (reality) {
+      try { knownRealityPlan = localRealityPlan(state.astraWorld,action.statement,clauses); } catch { /* Let the author interpret unsupported commands. */ }
+      if (knownRealityPlan) {
+        const plan = knownRealityPlan;
+        try {
+          localRealityWorld = plan.type==='interaction'
+            ? applyWorldPlan(state.astraWorld,{operations:plan.operations},{turnId:txId,mode:'reality',input:turnInput,realityStatement:action.statement,enforceScope:true,timedInteraction:true}).world
+            : applyRealityMutation(state.astraWorld, plan);
+        } catch (error) {
+          if (!openInput || error?.constructor !== Error) throw error;
+          knownRealityPlan = null;
+        }
+      }
+      if (!knownRealityPlan) action.minutes = 1;
+      if (!openInput && !knownRealityPlan && oversizedPlan)
+        throw Object.assign(new Error(`这道敕令包含超过 ${MAX_WORLD_PLAN_OPERATIONS} 段要求。请缩小单次敕令的范围后再发动。`), { code: 'AI_REALITY_PLAN_PENDING' });
     }
     let world, events, narration;
     let engineConversation = false, settledAuthored = false;
@@ -257,7 +343,7 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
     let degradation = null;
     if (knownRealityPlan) {
       const plan = knownRealityPlan;
-      world = plan.type==='interaction'?applyWorldPlan(state.astraWorld,{operations:plan.operations},{turnId:txId,mode:'reality',input:turnInput,realityStatement:action.statement,enforceScope:true,timedInteraction:true}).world:applyRealityMutation(state.astraWorld, plan);
+      world = localRealityWorld;
       beginPlayerSceneTurn(world,turnInput,{turnId:txId});
       captureWorldChanges(state.astraWorld, world, { turnId: txId, action: 'rewrite' });
       ({ world, events } = advanceAstraWorld(world, Math.max(1,Math.ceil(plan.elapsedMinutes||1))));
@@ -266,15 +352,26 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
       narration = { blocks:plan.type==='interaction'?settledRealityBlocks(state.astraWorld,world):[{ type: 'narr', text: realityOutcomeText(plan,outcome,world) }] };
     } else if(mechanicalRpg){
       let draft=structuredClone(state.astraWorld);
-      beginPlayerSceneTurn(draft,turnInput,{turnId:txId});recordHeardSpeech(draft,turnInput.speech);
-      if(action.type==='use_inventory'){
-        const used=useAstraInventory(draft,{itemId:action.itemId,action:action.operation},{turnId:txId});draft=used.world;mechanicResult=used;
-      }else if(action.type==='attack')mechanicResult=resolveCombatExchange(draft,action,txId);
-      // Training follows elapsed world time; combat and item ownership are checked at action start.
-      const settled=advanceAstraWorld(draft,action.minutes,{type:'speech'});world=settled.world;events=settled.events;
-      if(action.type==='train')mechanicResult=settleTraining(world,action,txId);
+      beginPlayerSceneTurn(draft,turnInput,{turnId:txId});recordHeardSpeech(draft,turnInput.speech,null,exactInput?txId:null);
+      const beforeAttempt = openInput ? structuredClone(draft) : null;
+      try {
+        if(action.type==='use_inventory'){
+          const used=useAstraInventory(draft,{itemId:action.itemId,action:action.operation},{turnId:txId});draft=used.world;mechanicResult=used;
+        }else if(action.type==='attack')mechanicResult=resolveCombatExchange(draft,action,txId);
+        // Training follows elapsed world time; combat and item ownership are checked at action start.
+        if(openInput&&action.type==='train'&&draft.player.travel)throw new Error('仍在旅途中，需先停驻才能修炼。');
+        const settled=advanceAstraWorld(draft,action.minutes,{type:'speech'});world=settled.world;events=settled.events;
+        if(action.type==='train')mechanicResult=settleTraining(world,action,txId);
+        narration={blocks:[{type:'narr',text:mechanicResult.summary}]};
+      } catch (error) {
+        if (!openInput) throw error;
+        action.attempt = blockedAttempt(action.type,error);
+        const settled=advanceAstraWorld(beforeAttempt,1,{type:'speech'});world=settled.world;events=settled.events;
+        const conversation=resolveAstraConversation(state.astraWorld,turnInput.speech||turnInput.action,recent);
+        narration={blocks:settleOpenAction(world,state.astraWorld,{input:turnInput,action,conversation,turnId:txId})};
+        degradation={degraded:true,code:'ENGINE_OPEN_INPUT',reasons:[]};
+      }
       captureWorldChanges(state.astraWorld,world,{turnId:txId,action:action.type});
-      narration={blocks:[{type:'narr',text:mechanicResult.summary}]};
     } else if(engineAction) {
       const settled=advanceAstraWorld(state.astraWorld,action.minutes,action.type==='travel'
         ? {type:'travel',destinationId:action.destinationId}:{type:'wait'});
@@ -301,9 +398,10 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
       const intent = action.type==='reality'
         ? {performed:true,modality:'reality',targetId:intentTarget||null,risk:0,warning:''}
         : assessIntent(draft, turnInput, intentTarget);
-      draft.simulation.intents[txId] = { ...intent, id: txId, minute: draft.minute };
+      draft.simulation.intents[txId] = { ...intent, id: txId, minute: draft.minute,
+        ...(openInput && turnInput.action ? {evidence:playerInputExcerpt(turnInput.action),evidenceSourceId:txId} : {}) };
       if (intent.warning) companionNotification(draft, 'intent:' + txId, intent.warning, txId, 'urgent');
-      recordHeardSpeech(draft, turnInput.speech, conversation?.targetId);
+      recordHeardSpeech(draft, turnInput.speech, conversation?.targetId, exactInput?txId:null);
       const settled = advanceAstraWorld(draft, action.minutes, action.type === 'travel'
         ? { type: 'travel', destinationId: action.destinationId } : { type: 'speech' });
       world = settled.world;
@@ -311,14 +409,20 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
       reconcileStories(world);
       if(state.story.flags.seededOpening&&!world.flags.playerScene){
         const resident=ensureSceneResident(world,{turnId:txId});
-        if(resident&&turnInput.speech)recordHeardSpeech(world,turnInput.speech,resident.id);
+        if(resident&&turnInput.speech)recordHeardSpeech(world,turnInput.speech,resident.id,exactInput?txId:null);
       }
       const beforeAction = structuredClone(world);
-      if (action.type === 'use_generated_item') {
-        const used = consumeGeneratedItem(world, action.itemId);
-        world = used.world;
-        events.push(used.event);
-      } else settleOrdinaryAction(world, action,txId);
+      try {
+        if (action.type === 'use_generated_item') {
+          const used = consumeGeneratedItem(world, action.itemId);
+          world = used.world;
+          events.push(used.event);
+        } else settleOrdinaryAction(world, action,txId);
+      } catch (error) {
+        if (!openInput || reality) throw error;
+        action.attempt = blockedAttempt(action.type,error);
+        world = beforeAction;
+      }
       captureWorldChanges(beforeAction, world, { turnId: txId + ':mechanical', action: action.type });
       propagateCausality(world);
       settleWorldRules(world, Object.values(ensureSimulation(world).events).filter(event => !previousCausalIds.has(event.id)));
@@ -343,7 +447,7 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
         } catch { packet.recalledSummaries = []; }
       }
       packet.playerTurn = { turnId: txId, mode: turnInput.action && !turnInput.speech ? 'action' : 'speech',
-        text: turnInput.speech || turnInput.action, speech: turnInput.speech, action: turnInput.action,
+        text: original.speech || original.action, speech: original.speech, action: original.action,
         targetId: null, timestamp: now() };
       packet.directorHook = directed.hook;
       packet.turnHandoff = directed.handoff;
@@ -354,6 +458,11 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
       packet.settledAction = action.type;
       packet.settledItemId = action.itemId || null;
       packet.intent = intent;
+      if (exactInput) packet.companionVoice = {
+        recent:(state.systemCompanion?.dialogueMemory||[]).filter(entry=>entry.role==='system').slice(-2).map(entry=>entry.text.slice(0,160)),
+        changes:Object.values(ensureSimulation(world).notifications).filter(entry=>!state.astraWorld.simulation?.notifications?.[entry.id])
+          .slice(-3).map(entry=>({text:entry.message,sourceId:entry.sourceId}))
+      };
       if (conversation) {
         const originalNpc=state.astraWorld.characters[conversation.targetId];
         const firstContact=Boolean(originalNpc)&&!originalNpc.metPlayer&&!(originalNpc.memories||[]).some(m=>m.source==='player-speech'
@@ -368,7 +477,18 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
       }
       const visibleEvents = events.filter(event => event.playerWitnessed).slice(-6);
       const quick=settings.fastDialogue?dialogueFrame(packet):null;
-      const authorPacket=action.type==='reality'?packet:quick||compactNarrativePacket(packet);
+      const authorSource=exactInput?{...packet,input:undefined}:packet;
+      const skipAuthor=openInput&&(settings.preferEngineOutcome||lengthError||action.attempt||oversizedPlan||!aiClient?.narrate);
+      let authorPacket, authorBudgetError;
+      if (!skipAuthor) {
+        try {
+          authorPacket=reality ? packet : quick||compactNarrativePacket(authorSource,
+            exactInput ? {maxChars:Math.min(16000,7000+rawInput.length)} : undefined);
+        } catch (error) {
+          if (!openInput || error?.code!=='AI_INPUT_BUDGET') throw error;
+          authorBudgetError=error.message;
+        }
+      }
       const messages = [
         { role: 'system', content: 'Roleplay 落仙 in natural Chinese. The player controls the protagonist; respond to this turn, never dictate their choices. Engine facts govern life, location, ownership, memory and time. New changes require worldPlan. Return complete JSON:{"blocks":[{"type":"narr|dlg|sys","name":"only for dlg: real speaker name","text":"Chinese"}],"worldPlan":{"operations":[]}}. No effects or surrounding commentary. narr is what I perceive; dlg contains direct speech only.' },
         { role: 'user', content: `世界事实：${JSON.stringify(authorPacket)}\n本回合已结算事件：${JSON.stringify(visibleEvents)}\n回应本轮实际含义。speech是说话，action是动作尝试；已结算事件不重演，普通动作与明确言灵分开。旁白写我所见所闻，别替我决定。` }
@@ -380,38 +500,59 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
       messages[0].content+='\n'+NARRATIVE_STYLE_RULES;
       messages[0].content+='\nAdd top-level turnCue (same shape as one block) as the final concrete beat awaiting the player. Do not repeat the prior handoff, replace choices with system advice or finish the player action for them.';
       if(quick){messages[0].content=DIALOGUE_PROMPT+'\n'+DIALOGUE_OPERATIONS;messages[1].content='世界事实：'+JSON.stringify(quick);}
-      if(action.type==='reality')messages.splice(0,messages.length,...realityAuthorMessages(world,packet,turnInput));
       messages[0].content+='\n'+SCENE_CHOICES_PROMPT;
       const baseDraft = structuredClone(world);
       const localName = settings.mode === 'local' ? await localModelName(settings) : '';
       let raw = '';
-      let errors = [];
+      let errors = authorBudgetError ? [authorBudgetError] : [];
       let wasTruncated = false;
       let budgetRetried=false;
-      const attempts = settings.mode === 'local' ? 2 : 3;
+      const authorDeadline=exactInput ? Date.now()+GAMEPLAY_AUTHOR_TIMEOUT_MS : null;
+      const attempts = skipAuthor || authorBudgetError ? 0 : settings.mode === 'local' ? 2 : 3;
       for (let attempt = 0; !narration && attempt < attempts; attempt++) {
         if (signal?.aborted) throw new Error('本回合已取消。');
+        if (authorDeadline && authorDeadline <= Date.now()) break;
         onProgress(attempt ? 'repair' : 'generating',attempt?{errors:[...errors],attempt}:undefined);
         try {
-          const requestMessages = settings.mode === 'local'
-            ? buildAstraLocalMessages(packet, visibleEvents, localName, attempt ? errors : [])
+          const lawMessages = reality ? realityAuthorMessages(world,packet,original,
+            { lean:budgetRetried, clauses, modelName:localName }) : null;
+          let requestMessages = reality
+            ? [...lawMessages, ...(attempt ? [{ role:'user', content:`上一份敕令提案未通过：${errors.join('；')}。\n重写完整 worldPlan，保留原指令的所有要求，只输出完整 JSON。` }] : [])]
+            : settings.mode === 'local'
+            ? buildAstraLocalMessages(authorSource, visibleEvents, localName, attempt ? errors : [],
+              exactInput ? {quick} : undefined)
             : attempt ? [...messages,
               ...(raw&&!wasTruncated?[{role:'assistant',content:raw.slice(0,10000)}]:[]),
               { role: 'user', content: `上一候选未通过：${errors.join('；')}。只修正这些问题，输出完整JSON。若错在worldPlan字段或证据，保留已经合格的场面和人物态度，不要另编一段；若错在复读、事实或空泛结尾，只改相关段落。dlg只留直接对白，动作放narr。每个听者最多一条social.observe，evidence仅用玩家本轮原文。` }] : messages;
+          if (openInput && !reality) requestMessages = requestMessages.map((message,index) => index === 0 ? {
+            ...message, content:message.content+'\n承接任何玩家输入。普通动作表示实际尝试，按在场、能力和反应叙述成功、躲开、反制或受阻。成功的机械变化只引用已经结算的事实，不因荒诞而空答或丢掉尝试。'
+          } : message);
+          const lawTokens = clauses.length ? Math.min(3000, 900 + clauses.length * 180) : 1000;
           raw = await aiClient.narrate(attempt === 2 && settings.mode==='hybrid-assist' ? { ...settings, forceCloudAssist: true } : settings,
             { requestType: attempt ? 'repair' : 'world', transactionId: `${txId}:narrative:${attempt}`,
               messages: requestMessages,
-              ...(wasTruncated?{maxTokens:1500}:action.type==='reality'?{maxTokens:1000}:quick?{maxTokens:768}:{}),
+              ...(reality ? { realityPlan:true, maxTokens:wasTruncated?Math.min(4096,lawTokens*2):lawTokens,
+                ...(clauses.length ? { temperature:0.2 } : {}) }
+                :wasTruncated?{maxTokens:1500}:quick?{maxTokens:768}:{}),
+              ...(authorDeadline ? {foregroundMs:Math.max(1,authorDeadline-Date.now())} : {}),
               signal, protectBudget: true });
         } catch (error) {
-          if(error?.code==='AI_INPUT_BUDGET'&&action.type==='reality'&&!budgetRetried){
-            budgetRetried=true;raw='';messages.splice(0,messages.length,...realityAuthorMessages(world,packet,turnInput,{lean:true}));
+          if (signal?.aborted || error?.code === 'AI_CANCELLED') throw error;
+          if (reality && !error?.terminalJob && (error?.code==='AI_QUEUE_PENDING' && error.status===202
+            || error?.status===429 && error.code!=='AI_INPUT_BUDGET')) throw error;
+          if(reality&&!budgetRetried&&['AI_INPUT_BUDGET','AI_BODY_TOO_LARGE'].includes(error?.code)){
+            budgetRetried=true;raw='';
             errors=['保留全部明确目标和操作，使用更精简格式。'];continue;
           }
           if (['AI_INVALID_JSON','AI_OUTPUT_TRUNCATED'].includes(error?.code)) {
             wasTruncated ||= error.code==='AI_OUTPUT_TRUNCATED';
-            errors=['上一回复未形成完整JSON。缩短旁白，保留完整worldPlan和blocks并闭合全部括号；不返回半个操作。'];
+            errors=[reality?'上一回复未形成完整 JSON。省去可选旁白并闭合全部括号。'
+              :'上一回复未形成完整JSON。缩短旁白，保留完整worldPlan和blocks并闭合全部括号；不返回半个操作。'];
             continue;
+          }
+          if (openInput) {
+            errors = [clean(error?.message || '叙事服务暂不可用', 100)];
+            break;
           }
           if (error?.status || /^AI_(?:RATE|TOKEN|INPUT|AUTH|QUOTA|NOT_CONFIGURED|MODEL|NETWORK|TIMEOUT|CANCELLED|BUSY)/u.test(error?.code||'')) throw error;
           if (!conversation?.targetId || signal?.aborted) throw error;
@@ -420,25 +561,27 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
         }
         onProgress('validating');
         let parsed;
-        try { parsed = parseNarration(raw, 'world'); }
+        try { parsed = clauses.length ? parseWorldPlanProposal(raw) : parseNarration(raw, 'world'); }
         catch (error) {
-          if(action.type==='reality'){try{parsed=parseWorldPlanProposal(raw);}catch{errors=[clean(error?.message||'提案格式未完整',100)];continue;}}
+          if(reality && !clauses.length){try{parsed=parseWorldPlanProposal(raw);}catch{wasTruncated=true;errors=[clean(error?.message||'提案格式未完整',100)];continue;}}
+          else if(reality){wasTruncated=true;errors=[clean(error?.message||'提案格式未完整',100)];continue;}
           else{errors = [clean(error?.message || '叙事格式无效', 100)]; continue;}
         }
-        parsed.blocks = stripExactPlayerSpeechEcho(parsed.blocks, turnInput.speech);
-        const inventedPlayerDialogue=hasInventedPlayerDialogue(parsed.blocks, turnInput.speech);
+        parsed.blocks = stripExactPlayerSpeechEcho(parsed.blocks, turnInput.speech,{preserveLength:exactInput});
+        const inventedPlayerDialogue=hasInventedPlayerDialogue(parsed.blocks);
         const immediateReality=action.type==='reality';
         if (inventedPlayerDialogue&&!immediateReality) { errors = ['擅自代玩家说话']; continue; }
         if (Object.keys(parsed.effects || {}).length) { errors = ['模型试图提出 Engine 效果']; continue; }
         let candidateWorld = structuredClone(baseDraft);
         try {
-          if (action.type === 'reality' && (!parsed.worldPlan?.operations?.length
-            || parsed.worldPlan.operations.some(op=>op.type==='concept.defer')))
+          if (reality && (!Array.isArray(parsed.worldPlan?.operations) || !parsed.worldPlan.operations.length
+            || parsed.worldPlan.operations.some(op=>!op || op.type==='concept.defer')))
             throw new Error('明确言灵须完整执行，不用concept.defer。数值用实体操作；接触、姿态等无数值经历用experience.record真实落账，不能因没有数值变化留空，也不必把人物改成受伤。');
+          if (reality) assertRealityPlanCoverage(parsed.worldPlan, clauses);
           if (parsed.worldPlan) {
             const applied = applyWorldPlan(baseDraft, parsed.worldPlan, { turnId: txId,
               mode: action.type === 'reality' ? 'reality' : 'ordinary', input: turnInput,
-              realityStatement:action.statement,
+              realityStatement:action.statement, realityClauses:clauses,
               conversationTargetId: conversation?.targetId,
               settledAction: action.type, settledItemId: action.itemId, enforceScope: true });
             candidateWorld = applied.world;
@@ -467,7 +610,7 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
         const livingTarget=conversation?.targetId&&candidateWorld.characters[conversation.targetId]?.alive;
         const answered = !turnInput.speech&&turnInput.action?{ok:true,errors:[]}:validateAstraConversation(checked.blocks,livingTarget?conversation:null,recent);
         if (checked.ok && answered.ok && !inventedPlayerDialogue&&(!immediateReality||checked.blocks.length)) { world = candidateWorld; narration = { blocks: checked.blocks,choices:parsed.choices };if(checked.warnings?.length)world.flags.lastNarrativeWarnings={turnId:txId,codes:checked.warnings};break; }
-        if(settings.narrativePolicy==='playable'&&!inventedPlayerDialogue&&checked.errors.length
+        if(!exactInput&&settings.narrativePolicy==='playable'&&!inventedPlayerDialogue&&checked.errors.length
           &&checked.errors.every(error=>error.code==='second-person-protagonist')
           &&validateAstraConversation(checked.blocks,conversation,recent).ok){
           candidateWorld.flags.lastNarrativeWarnings={turnId:txId,codes:['second-person-protagonist']};
@@ -479,6 +622,20 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
         errors = [...checked.errors.map(error => error.message), ...answered.errors];
         if(arrivalResident)errors.unshift(`候选抵达事实：${candidateWorld.locations[candidateWorld.player.locationId].name}近旁真实在场的是${arrivalResident.name}（${arrivalResident.id}，${arrivalResident.occupation||'当地居民'}）。此人属于候选抵达现场；保留原完整worldPlan并修正现场正文，不能重复执行动作。`);
       }
+      if (!narration && openInput) {
+        if (reality) {
+          const partial = applyKnownPartsOfOpenLaw(baseDraft,action.statement,clauses,txId);
+          const settled = settleOpenRealityLaw(partial.world,{statement:action.statement,input:original,turnId:txId,
+            clauses,conversationTargetId:conversation?.targetId,knownEffectCount:partial.knownEffectCount});
+          world=settled.world;
+          narration={blocks:settled.blocks};
+        } else {
+          world=baseDraft;
+          narration={blocks:settleOpenAction(world,state.astraWorld,{input:turnInput,action,conversation,turnId:txId})};
+        }
+        engineConversation=true;
+        degradation={degraded:true,code:reality?'ENGINE_OPEN_LAW':'ENGINE_OPEN_INPUT',reasons:errors.slice(0,3)};
+      }
       if (!narration && settings.mode==='local' && conversation?.targetId && action.type !== 'reality') {
         const fallback = fallbackAstraConversation(state.astraWorld, conversation);
         const checked = fallback && validateAstraNarration(world, fallback.blocks, { ...packet, recentTurns: [] });
@@ -486,7 +643,7 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
           degradation = { degraded: true, code: 'AI_GROUNDED_RECOVERY', reasons: errors.slice(0,3) };
           narration.blocks.push({ type:'sys',text:'叙事 AI 本轮未能给出有效回复。系统依据命簿作了有限回应；没有替 AI 创建新委托。可在设置中检查模型，或继续交谈。' }); }
       }
-      if (!narration) throw Object.assign(new Error(action.type==='reality'?'敕令原文已保留，AI还未完成可执行提案；可继续处理。':'回应还在整理，原话和存档已保留，可以续接。'), { code: action.type==='reality'?'AI_REALITY_PLAN_PENDING':'AI_NARRATIVE_INVALID',details:errors });
+      if (!narration) throw Object.assign(new Error(reality?`敕令尚未生效，原文已保留。${errors[0] || 'AI 未能完成可执行提案，请重试。'}`:'回应还在整理，原话和存档已保留，可以续接。'), { code: reality?'AI_REALITY_PLAN_PENDING':'AI_NARRATIVE_INVALID',details:errors });
       const continuingNpc = world.characters?.[conversation?.targetId];
       if (continuingNpc?.alive && !continuingNpc.travel && continuingNpc.locationId === world.player.locationId
         && narration.blocks.some(block => block.type === 'dlg' && block.name === conversation.targetName)) {
@@ -507,6 +664,7 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
     reconcileStories(world);
     reconcileQuestArcs(world);
     reconcilePlayerScene(world);
+    propagateCausality(world);
     const arrived=!world.player.travel&&(state.astraWorld.player.locationId!==world.player.locationId||state.astraWorld.player.travel);
     if(state.story.flags.seededOpening&&arrived)ensureSceneResident(world,{arrival:true,turnId:txId});
     let impact=describeSceneImpact(state.astraWorld,world,{actionType:action.type,statement:action.statement});
@@ -514,15 +672,23 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
     if(impact)world.flags.lastSceneImpact={...impact,atMinute:world.minute};
     const majorImpact=impact&&impact.kinds.some(kind=>kind!=='health-change');
     if(majorImpact)world.flags.recentSceneImpacts=[...(state.astraWorld.flags.recentSceneImpacts||[]),{...impact,atMinute:world.minute}].slice(-3);
-    const authorAftermath=knownRealityPlan||engineAction&&!['use_inventory','train'].includes(action.type);
+    const authorAftermath=knownRealityPlan||engineAction&&!action.attempt&&!(openInput&&mechanicResult?.outcome)&&!['use_inventory','train'].includes(action.type);
     if(!settings.autoAftermath&&authorAftermath&&majorImpact&&settings.renderSettledScenes!==false&&aiClient?.narrate){
       onProgress('generating');
-      const authored=await narrateSettledScene({sourceWorld:state.astraWorld,world,state,input:turnInput,settings,
-        transactionId:txId,aiClient,recent,signal,impact,handoff:selectAstraHandoff(world,{events}),actionType:action.type});
-      world=authored.world;narration={blocks:authored.blocks};settledAuthored=true;
+      try {
+        const authored=await narrateSettledScene({sourceWorld:state.astraWorld,world,state,input:turnInput,settings,
+          transactionId:txId,aiClient,recent,signal,impact,handoff:selectAstraHandoff(world,{events}),actionType:action.type});
+        world=authored.world;narration={blocks:authored.blocks};settledAuthored=true;
+      } catch (error) {
+        if (!openInput || signal?.aborted || error?.code==='AI_CANCELLED') throw error;
+      }
     }else if(authorAftermath&&majorImpact){
       const prose=conciseEngineAftermath(state.astraWorld,world,{actionType:action.type});
       if(prose.length)narration={blocks:prose};
+    }
+    if (exactInput && !narration.blocks.some(block=>block.type==='sys')) {
+      const reply = privateCompanionBeat(state.astraWorld,world,impact,txId);
+      if (reply) narration.blocks.push(reply);
     }
     if (world.terminal?.ended)
       companionNotification(world, 'terminal:' + txId, '此世的终局已经落定。命簿保存了造成这一刻的变化。', txId, 'urgent');
@@ -547,7 +713,8 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
     rememberPlayerScene(world,narration.blocks,{turnId:txId,input:turnInput});
     rememberSceneChoices(world,narration.choices,{turnId:txId});
     if (signal?.aborted) throw new Error('本回合已取消。');
-    narration = injectExactPlayerSpeech(narration, turnInput.speech);
+    narration = exactInput ? {...narration,blocks:[...exactPlayerBlocks(original),...narration.blocks]}
+      : injectExactPlayerSpeech(narration, turnInput.speech);
     const committed = projectAstraWorld(state, world);
     committed.systemCompanion ||= {};
     committed.systemCompanion.dialogueMemory = [...(committed.systemCompanion.dialogueMemory || []),
@@ -555,8 +722,8 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
     committed.updatedAt = new Date(now()).toISOString();
     const summary = summarizeWorldTurn({ before: state.astraWorld, after: world, input: turnInput, action, events });
     const actualProvider = !settledAuthored&&(knownRealityPlan || engineConversation || engineAction) ? 'engine' : aiClient.loadSticky?.(state.journeyId)?.provider || settings.provider || settings.mode || 'groq';
-    const turn = { id: txId, kind: 'world', userText: rawInput, speech: turnInput.speech,
-      actionText: turnInput.action, provider: actualProvider,
+    const turn = { id: txId, kind: 'world', ...(reality?{reality:true}:{}), ...(exactInput?{exactInput:true}:{}),
+      userText: rawInput, speech: original.speech, actionText:original.action, provider: actualProvider,
       cloudAssist: settings.mode === 'hybrid-assist' && actualProvider !== 'local' && actualProvider !== 'engine',
       model: settledAuthored?settings.model||'':knownRealityPlan ? 'reality-mutation' : engineAction ? 'world-clock' : engineConversation ? 'grounded-interaction' : settings.model || '',
       ...(degradation ? { diagnostics: degradation } : {}),
@@ -569,14 +736,16 @@ export async function runAstraWorldTurn({ source, input, settings = {}, transact
         : stateStore.saveAuto(mode, journaled) || journaled;
       try {
         await transcriptStore.appendTurn(committed.journeyId, turn);
+        const clear = migrateGameState({ ...journaled, transactionJournal: null }, mode);
+        state = stateStore.saveAutoIfJourney
+          ? await stateStore.saveAutoIfJourney(mode, clear, state.journeyId, journaled.revision, txId)
+          : stateStore.saveAuto(mode, clear) || clear;
       } catch (error) {
-        // Leave the journal to be recovered on the next launch.
+        // The world and its journal were already saved. Resume writing the
+        // chronicle without generating or charging for the same law twice.
+        if (reality || openInput) return { ok:true, historyPending:true, state:journaled, blocks:narration.blocks, turn };
         throw error;
       }
-      const clear = migrateGameState({ ...journaled, transactionJournal: null }, mode);
-      state = stateStore.saveAutoIfJourney
-        ? await stateStore.saveAutoIfJourney(mode, clear, state.journeyId, journaled.revision, txId)
-        : stateStore.saveAuto(mode, clear) || clear;
     } else {
       await transcriptStore.appendTurn(committed.journeyId, turn);
       state = migrateGameState(committed, mode);

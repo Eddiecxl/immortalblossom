@@ -1,5 +1,27 @@
-// Shared by both the short dialogue and full author, without a second AI call.
-export const ROLEPLAY_INTERPLAY_RULES='人物按最新personality、relationships和当前打算接话，旧对白不是永恒性格；性格/效忠被言灵改写后必须体现新态度，保留未被改掉的经历。态度的成因只能来自已记录事件；不能为新好感或效忠编造救命恩、旧交或交易。刚由言灵改写时延续这个改变，不倒填过去。调皮不是刻薄，谨慎不是每句审问；问来由就回答自己知道的具体原因，未知只说未知，不编旧案。承接recentTurns，别换词复读相同威胁、拍门、催走；没有新事件不升级局势。系统是脑内同伴，可适时接话、吐槽、提醒或安慰，不必每轮发言，不教训每次闲聊。sys与dlg/narr在blocks中按发生顺序穿插：系统只接已出现的上一拍，不能预知后面的对白，不冒充NPC说话；最后仍把回应机会留给玩家。';
+export const FIRST_PERSON_VIEW = 'narr 永远由我这个主角叙述，只写我能感知或确知的东西。主角自称“我”，叙述里不用主角姓名、“你”或“玩家”指代我。引语和 dlg 保留人物自己的称谓。主角的说话、动作和选择以玩家的原话为准，不替我补心声、发言或决定。';
+export const PRIVATE_SYSTEM_VOICE = '系统是只有主角听得见的脑内同伴，用自然短句直接对我说话。回应我刚说的话、可观察的异常、危险或当前真实变化，视处境提醒、宽慰、逗趣或留白。用独立 sys 块插在它所回应的一拍之后。人物听不到系统，不能接它的话，旁白不要另抄系统发言。预警基于当前事实，未发生的后果仅作为可能。';
+export const NPC_INTERPLAY = '人物根据自己的 voiceCue、personality、当前关系、打算和已有记忆回应同一件事。让措辞、迟疑、动作和选择体现各人判断。被言灵改写的态度以当前事实为准，保留原有经历。态度的缘由来自已有事件。直接回答问到的原因，未知可坦承。接续最近一拍，没有新变化就不重提相同威胁或催促。';
+export const ROLEPLAY_INTERPLAY_RULES = [NPC_INTERPLAY, FIRST_PERSON_VIEW, PRIVATE_SYSTEM_VOICE].join('\n');
+
+const temperament = {
+  curious: '顺着意外追问一个具体处', reserved: '开口有保留，以简短回应和动作表态',
+  kind: '先留意对方处境，措辞温和', ambitious: '说话有主张，关心眼下的筹码',
+  wary: '先厘清风险，问最关心的一件事', mischievous: '可接玩笑或俏皮试探，顾及对方感受',
+  patient: '从容听完，愿意把缘由说清', bold: '态度明快，愿意先亮出决定',
+  cautious: '谨慎说明顾虑，给出自己能接受的范围', proud: '在意体面，话说得直，保持自己的立场',
+  generous: '愿意关照对方，具体相助仍看实际处境', pragmatic: '交代眼前能做的事与实际条件'
+};
+
+export function characterVoiceCue(npc) {
+  const personality = typeof npc.personality === 'string' ? npc.personality.trim() : '';
+  const manner = Object.hasOwn(temperament, personality) ? temperament[personality] : '';
+  const plan = npc.currentPlan;
+  const towardPlayer = plan?.targetId === 'player' && !['cancelled', 'fulfilled', 'expired'].includes(plan.state);
+  const relationship = Number(npc.relationships?.player || 0);
+  const stance = relationship <= -30 ? '对我有戒备' : relationship >= 30 ? '目前倾向信任我' : '';
+  const intention = !towardPlayer ? '' : plan.type === 'avoid' ? '当前想避开我' : plan.type === 'support' ? '当前打算支持我' : '';
+  return [manner, stance, intention].filter(Boolean).join('。');
+}
 // Grounded dialogue guidance; avoid duplicating schema instructions.
 export const NARRATIVE_STYLE_RULES=[
   ROLEPLAY_INTERPLAY_RULES,
@@ -34,7 +56,7 @@ export function injuryNotice(before,after){
   :'你受了伤。疼痛还在，接下来小心些。'};
 }
 export function realityOutcomeText(plan,outcome,world){
- if(outcome?.applied===false)return '眼下已经是你指定的状态，言出法随没有再次改变它。';
+ if(outcome?.applied===false)return '眼下已经是我敕定的状态。';
  const npc=world.characters?.[plan.targetId];
  if(plan.type==='kill_npc'&&npc?.alive===false)return `${npc.name}的气息断了，身躯失去了生机。言出法随已经生效。`;
  if(plan.type==='resurrect_npc'&&npc?.alive)return `${npc.name}重新有了呼吸，已经活了过来。先前发生的事仍留在记忆里。`;
@@ -42,5 +64,5 @@ export function realityOutcomeText(plan,outcome,world){
  if(plan.type==='heal')return '伤势随着敕令消退，身体已经恢复。';
  if(plan.type==='teleport')return `脚下景象瞬息更换，我已来到${world.locations[world.player.locationId]?.name||'指定之地'}。`;
  if(plan.type==='numeric_mutation')return '敕令已成，指定的改变已经落在此世。';
- return outcome?.summary||'言出法随已生效，你指定的改变已经发生。';
+ return outcome?.summary||'言出法随已生效，我敕定的改变已经发生。';
 }

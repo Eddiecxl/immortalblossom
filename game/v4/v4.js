@@ -1,8 +1,7 @@
 import '../cloud-bridge.js';
-import {createPendingTurns} from '../pending-turn.js';
+import {createPendingTurns, isPendingLaw, shouldSettleQueuedLaw, queuedLawBeforeInput} from '../pending-turn.js';
 import {createSaveSession} from '../beta4/save-session.js';
 import {createAstraOpening} from '../astra-opening.js';
-import {canResolveAstraTurnLocally} from '../astra-turn.js';
 import {sceneChoices}from '../astra-choices.js';
 import {createLawQueueResume}from '../beta4/law-queue-resume.js';
 import {storyView} from '../astra-story.js';
@@ -19,7 +18,8 @@ import { createStorage } from '../storage.js';
 import { createTranscriptStore } from '../transcript-store.js';
 import { createAiTurnRunner } from '../ai-turn.js';
 import { createV31HybridClient, V31_PROVIDER_DEFAULTS } from '../v4-hybrid-client.js';
-import { normalizePlayerTurnInput, playerTurnIsEmpty, serializePlayerTurn, playerTurnDisplay } from '../player-turn.js';
+import { normalizePlayerTurnInput, serializePlayerTurn, readExactPlayerTurnInput, validateExactPlayerInput,
+  realityStatementForTurn, MAX_EXACT_PLAYER_INPUT_CHARS } from '../player-turn.js';
 import { inventoryRows, availableItemRows, realityInvocationCount, questRows, characterRows, commitmentRows, nearbyCharacterRows } from '../beta4/rpg-view.js';
 import { commitInventoryAction } from '../beta4/inventory-command.js';
 import { createExperience } from '../beta4/experience.js';
@@ -30,9 +30,9 @@ const dom = Object.fromEntries([
   'spiritValue','spiritBar','qiValue','goldValue','timeValue','lawCount','systemLine','locationValue','weatherValue','turnValue',
   'storyLocation','scenePeriod','sceneWeather','sceneThreat','storyScroll','suggestionStrip','composer',
   'speechInput','actionInput','sendButton','questHeadline','questDetail','characterChips','memoryPreview','echoList','saveButton','titleButton',
-  'exitGameButton','systemChatButton','systemChatLayer','systemInput','systemChatResponse','sendSystemButton','closeSystemChat','systemFeed','systemDockInput','systemDockSend','audioButton',
+  'exitGameButton','systemChatButton','systemChatLayer','systemInput','systemChatResponse','sendSystemButton','closeSystemChat','systemFeed','systemDockActions','systemArchiveActions','systemDockInput','systemDockSend','audioButton',
   'lawInvokeButton','lawLayer','lawInput','lawCostHint','lawSubmitButton','lawCloseButton','lawCancelButton',
-  'toast','worldDrawer','drawerBackdrop','drawerTitle','drawerContent','closeDrawer','petalField','worldImage'
+  'toast','worldDrawer','drawerBackdrop','drawerTitle','drawerContent','closeDrawer','petalField'
 ].map(id => [id, $(id)]));
 
 const stateStore = createStorage();
@@ -50,9 +50,10 @@ let transcript = [];
 let systemTranscript=[];
 let systemRevealEntries=null;
 let aftermathTimer=null;
+let aftermathAttempt=null;
 const lawQueue=createLawQueueResume({getState:()=>state,readPending:s=>pendingTurns.read(s),
  isReady:()=>!turnBusy&&!document.hidden&&!dom.gameShell.hidden&&!saveUI?.isBusy()&&!experience.isWriting()&&turnFlow.state()==='idle',
- submit:input=>submitTurn(input)});
+ submit:(input,id)=>submitTurn(input,{expectedPendingId:id})});
 let activeDrawer = 'world';
 let toastTimer;
 const cpuCores = Number(navigator.hardwareConcurrency || 8);
@@ -63,6 +64,7 @@ let turnBusy = false;
 let committedReveal=null;
 async function finishCommittedReveal(){if(committedReveal){const reveal=committedReveal;experience.skip();await reveal;}}
 let activeTurnController=null;
+let activeLawId=null;
 window.addEventListener('lx:cancel-ai-wait',()=>activeTurnController?.abort());
 window.addEventListener('lx:request-state',e=>{
   if(turnBusy&&['queued','quota-wait','cooldown'].includes(e.detail?.phase))
@@ -122,6 +124,8 @@ function runnerSettings() {
     renderSettledScenes:false,
     autoAftermath:true,
     narrativePolicy:'playable',
+    openInputOutcomes:true,
+    exactPlayerInput:true,
     fastDialogue:true,
     provider: profileProvider,
     model: settings.models?.[profileProvider] || V31_PROVIDER_DEFAULTS[profileProvider]?.model || '',
@@ -154,48 +158,12 @@ function node(tag, className, text) {
   return element;
 }
 
-function appendBlock(block, { player = false, animate = true } = {}) {
-  const wrap = node('article', `story-block ${player ? 'player' : block.type || 'narr'}`);
-  if (!animate) wrap.style.animation = 'none';
-  if (player) {
-    wrap.textContent = block.text;
-  } else if (block.type === 'dlg') {
-    wrap.append(node('b', '', block.name || '身份未知'), node('p', '', block.text));
-  } else {
-    wrap.textContent = block.text;
-  }
-  dom.storyScroll.append(wrap);
-}
-
-function appendPlayerTurn(turn, { animate = true } = {}) {
-  const normalized = normalizePlayerTurnInput({
-    speech: turn?.speech || '',
-    action: turn?.action || ''
-  });
-  const rows = playerTurnDisplay(normalized);
-  if (!rows.length && turn?.input) {
-    appendBlock({ type: 'player', text: turn.input }, { player: true, animate });
-    return;
-  }
-  const wrap = node('article', 'story-block player player-turn-block');
-  if (!animate) wrap.style.animation = 'none';
-  for (const row of rows) {
-    const line = node('div', 'player-turn-line ' + row.kind);
-    line.append(node('b', '', row.label), node('span', '', row.text));
-    wrap.append(line);
-  }
-  dom.storyScroll.append(wrap);
-}
-
 function rebuildStory() {
   experience.clear();
   const opening = dom.storyScroll.querySelector('.story-opening');
   dom.storyScroll.replaceChildren();
   if (opening && !transcript.length) {opening.textContent=`你身在${state.story.location}。此生命簿已接续，请沿眼前目标继续。`;dom.storyScroll.append(opening);}
-  for (const turn of transcript.slice(-60)) {
-    experience.renderBlocks(turn.blocks || [], turn.speech, {animate:false});
-  }
-  dom.storyScroll.scrollTop = dom.storyScroll.scrollHeight;
+  experience.renderHistory(transcript.slice(-60));
 }
 
 function renderSuggestions(suggestions = []) {
@@ -417,6 +385,12 @@ function closeDrawer() {
 async function applyInventoryAction(name,action,itemId){
   await finishCommittedReveal();
   if(!state||turnBusy||saveUI?.isBusy()||experience.isWriting()||state.story.flags?.playerDead)return;
+  const awaitingLaw = pendingTurns.read(state);
+  if (shouldSettleQueuedLaw(awaitingLaw,{manual:true})) {
+    const settled = await submitTurn(awaitingLaw.input,{expectedPendingId:awaitingLaw.id,manualEngine:true});
+    if (settled !== true || !state || turnBusy || state.story.flags?.playerDead) return;
+  }
+  interruptOptionalAftermath();
   const before=structuredClone(state);turnBusy=true;renderHud();renderDrawer('inventory');
   try{
     const result=await commitInventoryAction(state,{name,action,itemId},{stateStore,transcriptStore});
@@ -436,55 +410,131 @@ async function applyInventoryAction(name,action,itemId){
 
 function aftermathWork(){
   return state?.astraWorld?.flags?.pendingAftermath||
-    (state?.transactionJournal?.turn?.phase==='aftermath'?{generation:0}:null);
+    (state?.transactionJournal?{generation:0}:null);
 }
-function renderSystemDock() {
-  if (!dom.systemFeed || !state) return;
-  const memory = systemRevealEntries!==null?systemRevealEntries.slice(-20):systemTranscript.length?systemTranscript.slice(-20):(state.systemCompanion?.dialogueMemory||[]);
-  dom.systemFeed.replaceChildren();
-  if (!memory.length) {
-    dom.systemFeed.append(node('p', 'sys-msg', '系统在线。你继续说，我会盯着时间、人物和局势。'));
-  } else {
-    for (const entry of memory) {
-      const role = entry.role === 'player' ? 'player-msg' : 'sys-msg';
-      const p = node('p', role, entry.text || '');
-      dom.systemFeed.append(p);
-    }
+const paintedSystemMessages=new WeakMap();
+const systemScrollFrames=new WeakSet();
+const systemFollowsTail=panel=>panel.scrollHeight-panel.clientHeight-panel.scrollTop<40;
+const systemMemory=()=>systemRevealEntries??(systemTranscript.length?systemTranscript:(state?.systemCompanion?.dialogueMemory||[]));
+
+function followSystemTail(panel) {
+  if(systemScrollFrames.has(panel))return;
+  systemScrollFrames.add(panel);
+  requestAnimationFrame(()=>{systemScrollFrames.delete(panel);panel.scrollTop=panel.scrollHeight;});
+}
+
+function renderSystemMessages(panel,limit) {
+  const entries=systemMemory().slice(-limit);
+  const previous=paintedSystemMessages.get(panel);
+  if(previous?.length===entries.length&&entries.every((entry,index)=>entry===previous[index]))return panel.lastElementChild;
+  const follow=!previous||systemFollowsTail(panel);
+  const message=entry=>node('p',entry.role==='player'?'player-msg':'sys-msg',entry.text);
+  const prefix=entries.slice(0,-1);
+  if(previous?.length&&prefix.length&&prefix.every((entry,index)=>entry===previous[previous.length-prefix.length+index])){
+    if(previous.length===limit)panel.firstElementChild?.remove();
+    panel.append(message(entries.at(-1)));
+  }else{
+    const fragment=document.createDocumentFragment();
+    entries.forEach(entry=>fragment.append(message(entry)));
+    if(!entries.length)fragment.append(node('p','sys-msg','系统在线。'));
+    panel.replaceChildren(fragment);
   }
-  dom.systemFeed.scrollTop = dom.systemFeed.scrollHeight;
-  if(aftermathWork()&&!turnBusy){const button=node('button','subtle-button','接上刚才的反应');button.onclick=()=>resumePendingAftermath();dom.systemFeed.append(button);}
-  if(pendingTurns.read(state)?.input?.invocation){const button=node('button','subtle-button','撤回待续敕令');button.id='withdrawPendingLaw';button.disabled=turnFlow.state()==='engine_commit';button.onclick=()=>{
-    if(turnFlow.state()==='engine_commit'){dom.systemLine.textContent='敕令正在落账，不能在此时撤回；结果会保存在命簿中。';return;}
-    lawQueue.stop();activeTurnController?.abort();pendingTurns.clear();dom.systemLine.textContent='待续敕令已撤回，尚未改写世界。';renderSystemDock();};dom.systemFeed.append(button);}
+  paintedSystemMessages.set(panel,entries);
+  if(follow)followSystemTail(panel);
+  return panel.lastElementChild;
+}
+
+function withdrawPendingLaw(pending) {
+  if(pendingTurns.read(state)?.id!==pending.id||turnFlow.state()==='engine_commit')return;
+  lawQueue.stop();pendingTurns.clear();
+  if(activeLawId===pending.id)activeTurnController?.abort();
+  if(dom.speechInput.value===pending.input.speech)dom.speechInput.value='';
+  if(dom.actionInput.value===pending.input.action)dom.actionInput.value='';
+  dom.systemLine.textContent='待续敕令已撤回，尚未改写世界。';renderSystemDock();
+}
+
+function renderSystemActions() {
+  const pending=pendingTurns.read(state);
+  const law=isPendingLaw(pending)&&!pending.paused?pending:null;
+  const aftermath=!turnBusy&&!aftermathAttempt&&aftermathWork();
+  const history=Boolean(state?.transactionJournal);
+  const canSettle=!turnBusy&&law?.queued;
+  const committing=turnFlow.state()==='engine_commit';
+  const key=JSON.stringify([law?.id||'',Boolean(aftermath),history,Boolean(canSettle),committing]);
+  for(const holder of [dom.systemDockActions,dom.systemArchiveActions]){
+    if(holder.dataset.actionKey===key)continue;
+    holder.dataset.actionKey=key;
+    holder.replaceChildren();
+    if(aftermath){const button=node('button','subtle-button',history?'恢复行记':'接上刚才的反应');button.type='button';button.onclick=()=>resumePendingAftermath();holder.append(button);}
+    if(canSettle){
+      const button=node('button','subtle-button','由命簿结算');button.type='button';
+      button.onclick=()=>submitTurn(law.input,{expectedPendingId:law.id,manualEngine:true});holder.append(button);
+    }
+    if(law){
+      const button=node('button','subtle-button','撤回待续敕令');button.type='button';
+      button.id=holder===dom.systemDockActions?'withdrawPendingLaw':'withdrawPendingLawFromArchive';
+      button.disabled=committing;button.onclick=()=>withdrawPendingLaw(law);holder.append(button);
+    }
+    holder.hidden=!holder.childElementCount;
+  }
+}
+
+function renderSystemDock() {
+  if(!state)return;
+  renderSystemMessages(dom.systemFeed,20);
+  renderSystemActions();
 }
 
 async function revealTurn(blocks,speech,{opening=false,previousMemory=[],animate=true}={}){
-  systemRevealEntries=opening?[]:structuredClone(systemTranscript.length?systemTranscript:previousMemory);
+  systemRevealEntries=opening?[]:[...(systemTranscript.length?systemTranscript:previousMemory)];
   renderSystemDock();
   try{await experience.renderBlocks(blocks,speech,{animate,onSystemStart:row=>{
-    const entry={role:'system',text:''};systemRevealEntries.push(entry);renderSystemDock();
-    return {element:dom.systemFeed.lastElementChild,onProgress:text=>{entry.text=text;dom.systemFeed.scrollTop=dom.systemFeed.scrollHeight;}};
-  },onRowComplete:row=>{
-    if(row.type==='sys')systemRevealEntries.at(-1).text=row.text;
+    const entry={role:'system',text:''};systemRevealEntries.push(entry);
+    const element=renderSystemMessages(dom.systemFeed,20);
+    if(!dom.systemChatLayer.hidden)renderSystemArchive();
+    return {element,onProgress:text=>{
+      entry.text=text;
+      if(systemFollowsTail(dom.systemFeed))followSystemTail(dom.systemFeed);
+      if(!dom.systemChatLayer.hidden){
+        const archive=dom.systemChatResponse;
+        const follow=systemFollowsTail(archive);
+        archive.lastElementChild.textContent=text;
+        if(follow)followSystemTail(archive);
+      }
+    }};
   }});}finally{systemTranscript=systemRevealEntries||[];systemRevealEntries=null;renderSystemDock();}
 }
 
-async function resumePendingAftermath({insideTurn=false}={}){
+function interruptOptionalAftermath(){
   clearTimeout(aftermathTimer);aftermathTimer=null;
-  const pending=aftermathWork();
-  if(!pending||!insideTurn&&(turnBusy||dom.gameShell.hidden||document.hidden))return;
+  if(aftermathAttempt&&!aftermathAttempt.saving){
+    aftermathAttempt.controller.abort();aftermathAttempt=null;
+  }
+}
+
+async function resumePendingAftermath(){
+  clearTimeout(aftermathTimer);aftermathTimer=null;
+  if(!aftermathWork()||aftermathAttempt||turnBusy||saveUI?.isBusy()||experience.isWriting()||dom.gameShell.hidden||document.hidden)return;
+  if (shouldSettleQueuedLaw(pendingTurns.read(state),{manual:true})) return;
   const journeyId=state.journeyId,revision=state.revision;
-  if(!insideTurn){turnBusy=true;activeTurnController=new AbortController();renderHud();}
+  const attempt={controller:new AbortController(),saving:false};
+  aftermathAttempt=attempt;
+  const holdCommit=()=>{
+    if(aftermathAttempt!==attempt||attempt.controller.signal.aborted)throw Object.assign(new Error('已停止等待人物回应。'),{code:'AI_CANCELLED'});
+    attempt.saving=true;turnBusy=true;renderHud();
+  };
+  if(state.transactionJournal)holdCommit();
+  renderSystemActions();
   try{
-    dom.systemLine.textContent='刚才的事已经发生，人物正在回应…';
-    const result=await aiRunner.runAftermath({state,settings:runnerSettings(),signal:activeTurnController?.signal});
-    if(state?.journeyId!==journeyId||state.revision!==revision)return;
+    dom.systemLine.textContent=state.transactionJournal?'刚才的变化已保存，正在恢复行记…':'刚才的事已经发生，人物正在回应…';
+    const result=await aiRunner.runAftermath({state,settings:runnerSettings(),signal:attempt.controller.signal,onProgress:phase=>{if(phase==='saving')holdCommit();}});
+    if(aftermathAttempt!==attempt||state?.journeyId!==journeyId||state.revision!==revision)return;
     if(result.stale){
       if(result.currentState){state=ensureV31Canon(result.currentState,'ai');await loadTranscript(state.journeyId);rebuildStory();}
       dom.systemLine.textContent='命簿已有更新，旧回应没有覆盖新进度。';return {stale:true};
     }
     if(result.ok){
-      state=ensureV31Canon(result.state,'ai');persist();await saveSession.committed(state);
+      state=ensureV31Canon(result.state,'ai');await saveSession.committed(state);
       if(result.blocks?.length&&!dom.gameShell.hidden){
         const reveal=revealTurn(result.blocks,'',{previousMemory:systemTranscript});committedReveal=reveal;await reveal;committedReveal=null;
         transcript.push({input:'',speech:'',action:'',blocks:result.blocks,summary:result.turn?.summary||'',at:formatClock(state),turn:state.memory.turnCount,phase:'aftermath'});transcript=transcript.slice(-240);
@@ -494,41 +544,22 @@ async function resumePendingAftermath({insideTurn=false}={}){
         state=ensureV31Canon(result.state,'ai');
         if(!result.historyPending)await saveSession.committed(state);
       }
-      dom.systemLine.textContent='刚才的变化已保存，后续回应会自动接上。';
       const next=aftermathWork();
-      if(next&&(next.generation||0)<2&&result.code!=='AI_CANCELLED'&&result.code!=='SAVE_CONFLICT')aftermathTimer=setTimeout(()=>resumePendingAftermath(),4000);
+      const retryable=result.status===429||result.terminalJob||['AI_QUEUE_PENDING','AI_NARRATIVE_INVALID'].includes(result.code);
+      const waiting=Boolean(next&&!result.historyPending&&(next.generation||0)<2&&retryable);
+      dom.systemLine.textContent=result.historyPending?'刚才的变化已保存，行记待恢复。':waiting?'刚才的变化已保存，人物回应正在接续。':'刚才的变化已保存，可稍后接续人物回应。';
+      if(waiting)aftermathTimer=setTimeout(()=>resumePendingAftermath(),4000);
+      return {waiting};
     }
   }catch{
-    dom.systemLine.textContent='刚才的变化已保存，可以接上人物的后续回应。';
+    if(aftermathAttempt===attempt)dom.systemLine.textContent='刚才的变化已保存，可以接上人物的后续回应。';
   }finally{
-    if(!insideTurn){turnBusy=false;activeTurnController=null;committedReveal=null;renderAll({suggestions:getAvailableActions(state)});}
+    if(aftermathAttempt===attempt){
+      aftermathAttempt=null;
+      if(attempt.saving){turnBusy=false;committedReveal=null;}
+      if(state)renderAll({suggestions:getAvailableActions(state)});
+    }
   }
-}
-
-function rememberRealtimeSystem(text) {
-  if (!state || !text) return;
-  state.systemCompanion ||= {};
-  const old = Array.isArray(state.systemCompanion.dialogueMemory) ? state.systemCompanion.dialogueMemory : [];
-  const last = old.at(-1);
-  if (last?.role === 'system' && last?.text === text) return;
-  state.systemCompanion.dialogueMemory = [...old, { role: 'system', text }].slice(-12);
-}
-
-function realtimeSystemReaction(before, after, blocks = []) {
-  if (!before || !after) return '';
-  if (after.story.flags?.playerDead && !before.story.flags?.playerDead) return '……宿主。气血归零了。命簿没有替你作弊，这一世到这里。';
-  const hpLoss = Number(before.player.hp || 0) - Number(after.player.hp || 0);
-  if (hpLoss >= 25) return `宿主，刚才这一回合掉了 ${hpLoss} 点气血。不是演出，继续硬扛真的会死。`;
-  if (after.story.flags?.zhaoPursuitArrived && !before.story.flags?.zhaoPursuitArrived) return '宿主，赵天霸已经到了。不是“还在靠近”，人就在附近。';
-  if (before.story.location !== after.story.location) return `位置已更新：${after.story.location}。我会继续按这里的人物、时间和危险往下记。`;
-  const beforeAbs = absoluteMinutes(before), afterAbs = absoluteMinutes(after);
-  const elapsed = Math.max(0, afterAbs - beforeAbs);
-  const visible = (blocks || []).map(b => b?.text || '').join('');
-  if (!before.story.flags?.playerDead && after.story.flags?.playerDead) return '命簿已确认：你的气血归零，此世结束。';
-  const danger = Number(after.director?.dangerClocks?.zhaoPursuit || 0);
-  if (danger >= 3) return `外面的威胁已经到临界阶段。${elapsed ? `刚才现实又过去了 ${elapsed} 分钟。` : ''}`;
-  if (elapsed >= 10) return `这一回合现实推进了 ${elapsed} 分钟。世界没有停在原地。`;
-  return '';
 }
 
 function renderAll({ suggestions } = {}) {
@@ -540,7 +571,7 @@ function renderAll({ suggestions } = {}) {
   if (!dom.worldDrawer.hidden) renderDrawer(activeDrawer);
 }
 
-async function submitTurn(input) {
+async function submitTurn(input,{expectedPendingId,manualEngine=false}={}) {
   await finishCommittedReveal();
   if (!state) return;
   if (turnBusy || saveUI?.isBusy() || experience.isWriting()) return;
@@ -550,33 +581,51 @@ async function submitTurn(input) {
     return;
   }
   if (state.story.flags?.playerDead||state.astraWorld?.terminal?.ended||(!state.astraWorld && state.campaign?.status==='complete')) { showToast('此世已终；系统仍可交谈，返回标题可重新启程'); audioEngine.sfx('death'); return; }
-  const beforeState = structuredClone(state);
-  const playerTurn = normalizePlayerTurnInput(input);
   const savedPending=pendingTurns.read(state);
-  if(savedPending?.input?.invocation&&savedPending.input.speech===playerTurn.speech&&savedPending.input.action===playerTurn.action)playerTurn.invocation=true;
-  if (playerTurnIsEmpty(playerTurn)) {
+  if(expectedPendingId&&(savedPending?.id!==expectedPendingId||savedPending.paused))return false;
+  const playerTurn=readExactPlayerTurnInput(input);
+  if(savedPending?.input?.invocation&&savedPending.input.speech===playerTurn.speech&&savedPending.input.action===playerTurn.action)
+    playerTurn.invocation=true;
+  const inputError=validateExactPlayerInput(playerTurn);
+  if(inputError){
+    if(expectedPendingId)pendingTurns.pause(state,expectedPendingId,inputError);
+    dom.systemLine.textContent=inputError;showToast(inputError);
+    return {error:inputError};
+  }
+  const normalized = normalizePlayerTurnInput(playerTurn,{preserveLength:true});
+  const statement = realityStatementForTurn(normalized);
+  if (!normalized.speech&&!normalized.action) {
     showToast('至少填写“说话”或“动作”其中一项');
     return;
   }
-  if ((!canResolveAstraTurnLocally(state,playerTurn)&&!(await experience.requireKey())) || turnBusy) return;
+  const earlierLaw = !expectedPendingId && queuedLawBeforeInput(savedPending,playerTurn);
+  if (earlierLaw) {
+    const settled = await submitTurn(earlierLaw.input,{expectedPendingId:earlierLaw.id,manualEngine:true});
+    return settled === true ? submitTurn(playerTurn) : settled;
+  }
   if (!turnFlow.begin().ok) return;
+  interruptOptionalAftermath();
   turnBusy = true;
-  const serialized = serializePlayerTurn(playerTurn);
-  experience.pendingSpeech(playerTurn.speech);
+  const beforeState = structuredClone(state);
+  const serialized = serializePlayerTurn(playerTurn,{exact:true});
+  experience.pendingSpeech(playerTurn.speech,{firstPerson:true});
   let committedTurn = false;
+  let pending;
   audioEngine.unlock();
   audioEngine.sfx('send');
   dom.sendButton.disabled = true;
   dom.speechInput.disabled = true;
   dom.actionInput.disabled = true;
-  dom.systemLine.textContent = '正在结算这一回合：说话逐字保留，动作由世界规则判定。';
-  // Do not echo raw Speech/Action form fields into the story. Exact Speech is
-  // inserted once by the engine; Action is represented only by its resolved result.
+  dom.systemLine.textContent = statement ? '正在核对敕令的对象和结果…' : '正在结算这一回合：说话逐字保留，动作由世界规则判定。';
+  // The committed player blocks replace the transient speech preview.
   experience.followLatest();
 
   try {
     activeTurnController=new AbortController();
-    const settings=runnerSettings(),pending=pendingTurns.prepare(state,playerTurn,settings);
+    const settings=runnerSettings();pending=pendingTurns.prepare(state,playerTurn,settings);
+    if(shouldSettleQueuedLaw(pending,{manual:manualEngine}))settings.preferEngineOutcome=true;
+    activeLawId=statement?pending.id:null;
+    renderSystemDock();
     const result = await aiRunner.runWorld({
       state,
       input: playerTurn,
@@ -584,7 +633,7 @@ async function submitTurn(input) {
       signal:activeTurnController.signal,
       onProgress: (phase) => {
         if (phase === 'generating' || phase === 'repair') turnFlow.phase('ai_running');
-        if (phase === 'saving') {turnFlow.phase('engine_commit');const withdraw=document.getElementById('withdrawPendingLaw');if(withdraw)withdraw.disabled=true;}
+        if (phase === 'saving') {turnFlow.phase('engine_commit');renderSystemActions();}
         dom.systemLine.textContent = phase === 'validating'
           ? '正在核对人物、地点、时间、记忆与因果…'
           : phase === 'saving' ? '正在写入本地命簿与长期记忆…'
@@ -594,15 +643,19 @@ async function submitTurn(input) {
     });
 
     if (result.ok) {
-      state = ensureV31Canon(result.state, 'ai');
       committedTurn = true;
+      state = ensureV31Canon(result.state, 'ai');
       pendingTurns.clear();
       turnFlow.commit();
-      // Persist the committed engine transaction before its visual reveal.
-      persist();
-      let checkpointSaved = true;
-      try { await saveSession.committed(state); }
-      catch (error) { checkpointSaved = false; showToast('续玩检查点未更新；自动命簿仍已保存：' + error.message); }
+      if(result.historyPending){
+        try{state=ensureV31Canon(await stateStore.recoverPendingTurn('ai',state,transcriptStore),'ai');}
+        catch{/* The authoritative save still contains the world and its recovery journal. */}
+      }
+      let checkpointSaved = false;
+      if(!state.transactionJournal){
+        try{await saveSession.committed(state);checkpointSaved=true;}
+        catch(error){showToast('续玩检查点未更新；自动命簿仍已保存：'+error.message);}
+      }
       if(dom.speechInput.value===playerTurn.speech)dom.speechInput.value='';
       if(dom.actionInput.value===playerTurn.action)dom.actionInput.value='';
       const actionDetails=document.getElementById('actionDetails');if(actionDetails&&!dom.actionInput.value)actionDetails.open=false;
@@ -615,81 +668,96 @@ async function submitTurn(input) {
         provider: result.turn?.provider || '', model: result.turn?.model || ''
       });
       transcript = transcript.slice(-240);
-      const follow=await resumePendingAftermath({insideTurn:true});if(follow?.stale)return true;
+      if(state.transactionJournal){
+        const message='变化已生效并保存，行记待恢复。';
+        dom.systemLine.textContent=message;showToast(message);renderAll({suggestions:getAvailableActions(state)});
+        return true;
+      }
+      const diagnostics = result.turn?.diagnostics;
+      const engineFallback=['ENGINE_OPEN_LAW','ENGINE_OPEN_INPUT'].includes(diagnostics?.code);
       experience.showEvents(beforeState,state);
-      const liveReaction = realtimeSystemReaction(beforeState, state, result.blocks);
-      if (liveReaction) rememberRealtimeSystem(liveReaction);
-      persist();
       if (checkpointSaved) showToast('自动命簿已更新');
       audioEngine.sfx(state.story.flags?.playerDead ? 'death' : Number(state.director?.dangerClocks?.zhaoPursuit || 0) >= 3 ? 'danger' : 'turn');
       renderAll({ suggestions: state.story.flags?.playerDead ? [] : getAvailableActions(state) });
       const sticky = aiClient.loadSticky(state.journeyId);
-      dom.systemLine.textContent = result.turn?.diagnostics?.degraded
+      dom.systemLine.textContent = diagnostics?.code==='ENGINE_OPEN_LAW'
+        ? '敕令已写入世界记录，可继续行动。'
+        : diagnostics?.code==='ENGINE_OPEN_INPUT'
+        ? '本回合由命簿直接结算，可继续行动。'
+        : diagnostics?.degraded
         ? '本回合使用命簿有限回应 · AI 未生成有效叙事，详见系统提示'
         : result.turn?.cloudAssist
         ? `命簿已续 · 本回合使用 ${V31_PROVIDER_DEFAULTS[result.turn.provider]?.label || result.turn.provider} 云端辅助`
+        : statement
+        ? '敕令已结算，变化已写入命簿。'
         : sticky?.provider
         ? `命簿已续 · ${V31_PROVIDER_DEFAULTS[sticky.provider]?.label || sticky.provider}`
         : 'AI 与游戏规则已同步。';
-      if(aftermathWork())dom.systemLine.textContent='变化已经生效，人物的后续回应会自动接上。';
+      if(aftermathWork()){
+        dom.systemLine.textContent+=engineFallback?' 人物回应可稍后接续。':' 人物回应将接续。';
+        if(!engineFallback)aftermathTimer=setTimeout(()=>resumePendingAftermath(),400);
+      }
       return true;
     }
 
-    // A fixed cloud route never substitutes another writing engine. If Groq
-    // cannot produce a causally valid turn after same-provider retries/repair,
-    // leave reality untouched and let the player retry without style-jumping.
-    if(playerTurn.invocation&&(result.code==='AI_QUEUE_PENDING'||result.status===429&&result.code!=='AI_INPUT_BUDGET')){
-      turnFlow.fail();lawQueue.schedule();dom.systemLine.textContent='敕令已记下，正在自动衔接；无需重复发动。';renderSystemDock();return 'queued';
+    // Keep the acknowledged cloud job and its raw draft together until the
+    // player or the front-end waiting limit requests ledger settlement.
+    if(statement&&pendingTurns.read(state)?.id===pending.id&&(result.code==='AI_QUEUE_PENDING'||result.status===429&&result.code!=='AI_INPUT_BUDGET')){
+      pendingTurns.markQueued(state,pending.id);
+      turnFlow.fail();lawQueue.schedule();dom.systemLine.textContent='敕令正在排队，等待过久时命簿会接手结算。';renderSystemDock();return 'queued';
     }
-    if(result.terminalJob||['AI_REALITY_PLAN_PENDING','AI_NARRATIVE_INVALID','AI_AUTH_FAILED','AI_NOT_CONFIGURED','AI_MODEL_UNAVAILABLE'].includes(result.code))pendingTurns.clear();
-    throw Object.assign(new Error(result.error || '本回合尚未完成。'),{code:result.code,retryAfterMs:result.retryAfterMs});
+    const terminal=result.terminalJob||['AI_REALITY_PLAN_PENDING','AI_NARRATIVE_INVALID','AI_AUTH_FAILED','AI_NOT_CONFIGURED','AI_MODEL_UNAVAILABLE','AI_INPUT_BUDGET','AI_BODY_TOO_LARGE'].includes(result.code);
+    if(terminal&&!statement)pendingTurns.clear();
+    throw Object.assign(new Error(result.error || '本回合尚未完成。'),{code:result.code,terminal});
   } catch (error) {
-    if (!committedTurn) turnFlow.fail();
     const message = String(error?.message || 'Groq 暂时没有生成可提交的叙事。');
-    dom.systemLine.textContent = `回合未提交：${message} · 输入与世界保持原样。`;
+    if(committedTurn){showToast('命簿已保存，画面或后续回应待恢复。');return true;}
+    turnFlow.fail();
+    if(statement&&pending&&pendingTurns.read(state)?.id!==pending.id)return false;
+    if(statement&&pending)pendingTurns.pause(state,pending.id,message,{retryWithNewId:Boolean(error.terminal)});
+    dom.systemLine.textContent = statement ? `敕令尚未生效。${message}` : `回合未提交：${message} · 输入与世界保持原样。`;
     showToast(message);
+    renderSystemDock();
     audioEngine.sfx('danger');
-    return false;
+    return {code:error.code,error:message};
   } finally {
     committedReveal=null;
     turnBusy = false;
     activeTurnController=null;
+    activeLawId=null;
     experience.pendingSpeech('');
+    renderSystemDock();
     const dead = Boolean(state?.story?.flags?.playerDead||state?.astraWorld?.terminal?.ended||(!state?.astraWorld && state?.campaign?.status==='complete'));
     dom.sendButton.disabled = dead || turnFlow.state() !== 'idle';
     dom.speechInput.disabled = dead;
     dom.actionInput.disabled = dead;
-    if (!dead) dom.speechInput.focus();
+    if(!dead&&dom.lawLayer.hidden)(dom.systemChatLayer.hidden?dom.speechInput:dom.systemInput).focus({preventScroll:true});
   }
 }
 
-setInterval(() => {
-  if (!state || turnBusy) return;
-  const phase = turnFlow.state();
-  if (phase === 'cooldown') {
-    dom.sendButton.disabled = true;
-    dom.systemLine.textContent = `本回合已保存 · 调息 ${(turnFlow.remainingMs() / 1000).toFixed(1)} 秒后可继续`;
-  } else if (dom.sendButton.disabled && !state.story.flags?.playerDead && !state.astraWorld?.terminal?.ended) {
-    dom.sendButton.disabled = false;
-    dom.systemLine.textContent = '命簿已续 · 可以继续说话。';
-    dom.speechInput.focus();
-  }
-}, 200);
-
 async function enterGame(nextState, { resetLog = false, revealOpening = false } = {}) {
+  if(turnBusy)return;
+  interruptOptionalAftermath();
   if(!nextState.aiRoute){const old=aiClient.loadSticky(nextState.journeyId)?.provider||aiClient.loadSettings().mode||'groq';bindJourneyAi(nextState,old,aiClient.loadSettings().models?.[old]||'local');}
   aiClient.saveSettings({mode:nextState.aiRoute.provider,preferred:nextState.aiRoute.provider,models:{[nextState.aiRoute.provider]:nextState.aiRoute.model}});
-  if (!(await experience.requireKey()) || turnBusy) return;
   audioEngine.unlock();
+  if(state?.journeyId!==nextState.journeyId){
+    dom.lawInput.value='';dom.lawLayer.hidden=true;
+    dom.speechInput.value='';dom.actionInput.value='';document.getElementById('actionDetails').open=false;
+  }
   state = ensureV31Canon(nextState, 'ai');
   if(state.transactionJournal){try{state=await stateStore.recoverPendingTurn('ai',state,transcriptStore);}catch(error){showToast('上次结算已保存，行记恢复待重试：'+error.message);}}
   if (resetLog) {transcript = [];systemTranscript=[];}
   else await loadTranscript(state.journeyId);
-  persist();
+  if(!state.transactionJournal)persist();
   const pending=pendingTurns.read(state);
   // Restore before revealing the composer. Restoring after the entrance
   // animation would erase a new draft typed while the panels were appearing.
-  if(pending){dom.speechInput.value=pending.input.speech;dom.actionInput.value=pending.input.action;}
+  if(pending){
+    dom.speechInput.value=pending.input.speech;
+    dom.actionInput.value=pending.input.action;
+    document.getElementById('actionDetails').open=Boolean(pending.input.action);
+  }
   const showOpening=revealOpening&&transcript.length===1;
   if(showOpening)systemRevealEntries=[];
   if(showOpening)turnBusy=true;
@@ -700,13 +768,16 @@ async function enterGame(nextState, { resetLog = false, revealOpening = false } 
   refreshAiBadge();
   if(aftermathWork())aftermathTimer=setTimeout(()=>resumePendingAftermath(),0);
   if(pending){
-   if(pending.input.invocation){lawQueue.schedule();dom.systemLine.textContent='上次敕令已恢复，正在自动衔接。';}
+   if(isPendingLaw(pending)){
+     if(!pending.paused)lawQueue.schedule();
+     dom.systemLine.textContent=pending.paused?`上次敕令尚未生效，原文已恢复。${pending.error||''}`:'上次敕令已恢复，正在自动衔接。';
+   }
    else dom.systemLine.textContent='上次等待的原话已恢复；落笔会继续同一云端请求。';}
   if (!state.story.flags?.playerDead) dom.speechInput.focus();
 }
 
 function selectJourneyProvider(){
- return new Promise(resolve=>{const layer=node('div','ai-layer');layer.style.cssText='position:fixed;inset:0;z-index:2000;display:grid;place-items:center;background:#020b12dd';const panel=node('section','ai-panel');panel.style.cssText='max-width:540px;padding:32px;border:1px solid #c9ad6a;background:#0b202b;color:#f6e8bf';panel.append(node('h2','','选择此世的叙事 AI'),node('p','','选择会随命簿保存。此旅程中无法切换，想换供应商需重新启程。'));
+ return new Promise(resolve=>{const layer=node('div','ai-layer');layer.style.cssText='position:fixed;inset:0;z-index:2000;display:grid;place-items:center;background:#020b12dd';const panel=node('section','ai-panel');panel.style.cssText='max-width:540px;padding:32px;border:1px solid #c9ad6a;background:#0b202b;color:#f6e8bf';panel.append(node('h2','','选择此世的叙事 AI'),node('p','','供应商随命簿保存。AI 暂时不可用时，命簿仍可处理游戏回合。'));
  for(const [id,p]of Object.entries(JOURNEY_PROVIDERS)){const b=node('button','gold-button',p.label);b.dataset.journeyProvider=id;b.style.cssText='display:block;width:100%;margin:16px 0;padding:18px';b.onclick=()=>{layer.remove();resolve(id);};panel.append(b);}
  const cancel=node('button','','返回');cancel.onclick=()=>{layer.remove();resolve(null);};panel.append(cancel);layer.append(panel);document.body.append(layer);});
 }
@@ -716,7 +787,6 @@ async function startNew() {
   try {
     const choice=await selectJourneyProvider();if(!choice)return;
     aiClient.saveSettings({mode:choice,preferred:choice,models:{[choice]:JOURNEY_PROVIDERS[choice].model}});
-    if (!(await experience.requireKey())) return;
     if (safeLoad() && !(await experience.confirmNew())) return;
     const opening = createAstraOpening(ensureV31Canon(createMainStoryState('顾长生'), 'ai'));
     const fresh=opening.state;
@@ -730,6 +800,7 @@ async function startNew() {
 
 function returnTitle() {
   if (turnBusy) {showToast('这一回合正在落笔，请稍候'); return;}
+  interruptOptionalAftermath();
   experience.skip();
   experience.audio.setScene('title');
   state=null;
@@ -756,32 +827,40 @@ async function exitGame() {
   showToast('浏览器后备模式：请关闭此标签页退出游戏');
 }
 
+let systemReturnFocus=null;
 function setSystemLayer(open) {
+  if(open===!dom.systemChatLayer.hidden)return;
   dom.systemChatLayer.hidden = !open;
   if (open) {
+    systemReturnFocus=document.activeElement;
     renderSystemArchive();
     dom.systemInput.focus();
+  }else{
+    systemReturnFocus?.focus({preventScroll:true});
+    systemReturnFocus=null;
   }
 }
 
 function systemArchive(turns){return turns.slice(-100).flatMap(t=>t.kind==='system'?[...(t.userText?[{role:'player',text:t.userText}]:[]),{role:'system',text:(t.blocks||[]).map(b=>b.text).join('\n')}]:
  (t.blocks||[]).filter(b=>b.type==='sys').map(b=>({role:'system',text:b.text}))); }
-function renderSystemArchive(){dom.systemChatResponse.replaceChildren();for(const entry of systemTranscript.length?systemTranscript:(state?.systemCompanion?.dialogueMemory||[])){dom.systemChatResponse.append(node('p',entry.role==='player'?'player-msg':'sys-msg',entry.text||''));}if(!dom.systemChatResponse.childNodes.length)dom.systemChatResponse.textContent='系统在此。外界时间已冻结。';dom.systemChatResponse.scrollTop=dom.systemChatResponse.scrollHeight;}
+function renderSystemArchive(){renderSystemMessages(dom.systemChatResponse,100);renderSystemActions();}
 
 async function submitSystemChat() {
   if (!state || turnBusy || saveUI?.isBusy() || experience.isWriting()) return;
   const activeInput = !dom.systemChatLayer.hidden ? dom.systemInput?.value : dom.systemDockInput?.value;
   const input = String(activeInput).trim();
   if (!input) return;
+  interruptOptionalAftermath();
   turnBusy = true;
   const beforeDay = state.story.day;
   const beforeMinute = state.story.minuteOfDay;
   if (dom.sendSystemButton) dom.sendSystemButton.disabled = true;
   if (dom.systemDockSend) dom.systemDockSend.disabled = true;
-  if (dom.systemChatResponse) dom.systemChatResponse.textContent = '系统正在回应…';
+  if (dom.systemChatResponse){paintedSystemMessages.delete(dom.systemChatResponse);dom.systemChatResponse.textContent='系统正在回应…';}
   if (dom.systemDockInput) dom.systemDockInput.disabled = true;
   renderSystemDock();
   try {
+    if(state.transactionJournal)state=ensureV31Canon(await stateStore.recoverPendingTurn('ai',state,transcriptStore),'ai');
     const result = await aiRunner.runSystem({
       state,
       input,
@@ -818,14 +897,27 @@ async function submitSystemChat() {
 }
 
 
-function setLawLayer(open) {
+function setLawLayer(open,{discard=false}={}) {
   dom.lawLayer.hidden = !open;
   if (open) {
-    dom.lawCostHint.textContent = '代价未结算 · 结果必定实现 · 愿望越大，随机代价区间越高';
+    const pending=pendingTurns.read(state);
+    const restoringDraft=!dom.lawInput.value&&pending?.paused&&pending.input.invocation;
+    if(restoringDraft)dom.lawInput.value=pending.input.action.replace(/^言出法随\s*[:：]/u,'');
+    updateLawCostHint();
+    if(pending?.paused&&pending.input.invocation&&pending.input.action===`言出法随：${dom.lawInput.value}`&&pending.error)
+      dom.lawCostHint.textContent=pending.error;
     dom.lawInput.focus();
-  } else {
+  } else if(discard) {
     dom.lawInput.value = '';
+    const pending=pendingTurns.read(state);
+    if(pending?.paused&&pending.input.invocation){
+      if(dom.actionInput.value===pending.input.action)dom.actionInput.value='';
+      pendingTurns.clear();
+      dom.systemLine.textContent='敕令草稿已收回。';
+      renderSystemDock();
+    }
   }
+  if(!open)dom.lawInvokeButton.focus({preventScroll:true});
 }
 
 function estimateLawScale(text) {
@@ -837,24 +929,37 @@ function estimateLawScale(text) {
   return '凡愿级 · 轻微因果代价区间';
 }
 
+function updateLawCostHint() {
+  const wish=dom.lawInput.value;
+  const error=validateExactPlayerInput({action:`言出法随：${wish}`});
+  dom.lawInput.setAttribute('aria-invalid',String(Boolean(error)));
+  dom.lawCostHint.textContent=error||(wish.trim()?estimateLawScale(wish)+' · 以命簿实际结算为准':`单次约 ${MAX_EXACT_PLAYER_INPUT_CHARS/10000} 万字。可分段列出对象和结果。`);
+  return error;
+}
+
 async function submitLaw() {
-  if (!state) return;
+  if (!state||dom.lawSubmitButton.disabled) return;
   if(turnBusy&&!committedReveal){dom.lawCostHint.textContent='上一回合尚在等待；这道敕令已保留，待完成或停止等待后可发动。';return;}
-  const wish = String(dom.lawInput.value || '').trim();
-  if (!wish) {
+  const wish = dom.lawInput.value;
+  if (!wish.trim()) {
     dom.lawCostHint.textContent = '先写下你要此世实现的结果。';
     dom.lawInput.focus();
     return;
   }
+  if(updateLawCostHint()){dom.lawInput.focus();return;}
   audioEngine.unlock();
   audioEngine.sfx('law');
   dom.lawSubmitButton.disabled = true;
   dom.lawCostHint.textContent = estimateLawScale(wish) + ' · 正在敕令世界…';
   dom.lawLayer.hidden=true;
   try {
-    const committed=await submitTurn({ speech: '', action: `言出法随：${wish}`,invocation:true });
-    if(committed)dom.lawInput.value='';
-    else{dom.lawInput.value=wish;dom.lawLayer.hidden=false;dom.lawCostHint.textContent='本次尚未完成，敕令原文已保留，可再次发动。';}
+    const result=await submitTurn({ speech: '', action: `言出法随：${wish}`,invocation:true });
+    if(result===true||result==='queued')dom.lawInput.value='';
+    else if(result!==false){
+      dom.lawLayer.hidden=false;
+      dom.lawCostHint.textContent=result?.error||'敕令尚未提交，原文已保留。';
+      dom.lawInput.focus();
+    }
   } finally {
     dom.lawSubmitButton.disabled = false;
   }
@@ -889,33 +994,26 @@ function installPetals() {
   }
 }
 
-function installParallax() {
-  if (lowSpecUI || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  addEventListener('pointermove', (event) => {
-    const x = (event.clientX / innerWidth - .5) * 8;
-    const y = (event.clientY / innerHeight - .5) * 5;
-    requestAnimationFrame(() => {
-      dom.worldImage.style.transform = `scale(1.045) translate(${-x}px,${-y}px)`;
-    });
-  }, { passive: true });
-}
-
-
 async function refreshAiBadge() {
+  const journey = state;
+  const previousStatus = dom.systemLine.textContent;
   try {
     const info = await aiClient.status(true);
+    if(state!==journey||turnBusy||dom.systemLine.textContent!==previousStatus)return info;
     const settings = aiClient.loadSettings();
     const rawSticky = state ? aiClient.loadSticky(state.journeyId) : null;
     const sticky = rawSticky?.provider === 'local' && !['local','hybrid-assist'].includes(settings.mode) ? null : rawSticky;
-    if (sticky?.provider) {
+    const provider = sticky?.provider || settings.mode;
+    const local = provider==='local'||provider==='hybrid-assist';
+    const available = local ? info.local?.modelInstalled&&info.local?.runtimeInstalled : info.cloud?.configured?.[provider]&&settings.models?.[provider];
+    if(!available){
+      dom.systemLine.textContent='叙事 AI 暂未就绪。可以继续游戏，或在 AI 设置中检查连接。';
+    } else if (sticky?.provider) {
       dom.systemLine.textContent = `叙事 AI：${V31_PROVIDER_DEFAULTS[sticky.provider]?.label || sticky.provider}${sticky.reason === 'cloud-assist' || sticky.reason === 'hybrid-assist' ? ' · 云端辅助已使用' : ' · 路由已固定'}`;
     } else if (['local','hybrid-assist'].includes(settings.mode)) {
-      dom.systemLine.textContent = info.local?.modelInstalled && info.local?.runtimeInstalled
-        ? `本地 AI 已选定${settings.mode === 'hybrid-assist' ? '；必要时可使用已配置云端辅助' : '；不会自动使用云端'}`
-        : '本地 AI 已选定，但模型组件尚未就绪。';
+      dom.systemLine.textContent = '本地叙事 AI 已就绪。';
     } else {
-      const provider = settings.mode === 'auto-stable' ? (settings.preferred || 'groq') : (settings.mode || 'groq');
-      dom.systemLine.textContent = `叙事 AI：${V31_PROVIDER_DEFAULTS[provider]?.label || provider} · Game Engine 独立保存世界状态`;
+      dom.systemLine.textContent = `叙事 AI：${V31_PROVIDER_DEFAULTS[provider]?.label || provider} · 世界由命簿结算`;
     }
     return info;
   } catch {
@@ -1121,6 +1219,7 @@ dom.closeSystemChat?.addEventListener('click', () => setSystemLayer(false));
 dom.systemChatLayer?.addEventListener('click', (event) => { if (event.target === dom.systemChatLayer) setSystemLayer(false); });
 dom.sendSystemButton?.addEventListener('click', submitSystemChat);
 dom.systemInput?.addEventListener('keydown', (event) => {
+  if(event.isComposing||event.keyCode===229)return;
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     submitSystemChat();
@@ -1128,15 +1227,10 @@ dom.systemInput?.addEventListener('keydown', (event) => {
 });
 dom.lawInvokeButton.addEventListener('click', () => setLawLayer(true));
 dom.lawCloseButton.addEventListener('click', () => setLawLayer(false));
-dom.lawCancelButton.addEventListener('click', () => setLawLayer(false));
+dom.lawCancelButton.addEventListener('click', () => setLawLayer(false,{discard:true}));
 dom.lawLayer.addEventListener('click', (event) => { if (event.target === dom.lawLayer) setLawLayer(false); });
 dom.lawSubmitButton.addEventListener('click', submitLaw);
-dom.lawInput.addEventListener('input', () => {
-  const wish = String(dom.lawInput.value || '').trim();
-  dom.lawCostHint.textContent = wish
-    ? estimateLawScale(wish) + ' · 最终代价将在实现时从该等级的因果池随机落定'
-    : '代价未结算 · 结果必定实现 · 愿望越大，随机代价区间越高';
-});
+dom.lawInput.addEventListener('input', updateLawCostHint);
 dom.lawInput.addEventListener('keydown', (event) => {
   if (event.isComposing || event.keyCode === 229) return;
   if (event.key === 'Enter' && !event.shiftKey) {
@@ -1144,6 +1238,22 @@ dom.lawInput.addEventListener('keydown', (event) => {
     submitLaw();
   }
 });
+document.addEventListener('keydown',event=>{
+  const law=!dom.lawLayer.hidden;
+  const layer=law?dom.lawLayer:!dom.systemChatLayer.hidden?dom.systemChatLayer:null;
+  if(!layer||event.isComposing||event.keyCode===229)return;
+  if(event.key==='Escape'){
+    event.preventDefault();event.stopImmediatePropagation();
+    if(law)setLawLayer(false);else setSystemLayer(false);
+  }
+  if(event.key==='Tab'){
+    const fields=[...layer.querySelectorAll('button:not([disabled]), textarea:not([disabled]), [tabindex="0"]')].filter(field=>field.getClientRects().length);
+    if(!fields.length)return;
+    const first=fields[0],last=fields.at(-1),current=document.activeElement;
+    if(event.shiftKey&&(current===first||!layer.contains(current))){event.preventDefault();last.focus();}
+    else if(!event.shiftKey&&(current===last||!layer.contains(current))){event.preventDefault();first.focus();}
+  }
+},true);
 for (const button of document.querySelectorAll('[data-panel]')) button.addEventListener('click', () => openDrawer(button.dataset.panel));
 for (const button of document.querySelectorAll('[data-drawer-tab]')) button.addEventListener('click', () => renderDrawer(button.dataset.drawerTab));
 dom.closeDrawer.addEventListener('click', closeDrawer);
@@ -1164,7 +1274,6 @@ if (dom.audioButton && !audioEngine.isEnabled()) {
 
 installPetals();
 installLawDust();
-installParallax();
 installAiSettingsPanel();
 experience = createExperience({aiClient,onAiSettings:()=>window.dispatchEvent(new Event('lx:open-ai')),onTitle:returnTitle,onReady:async()=>{await saveSession.initialize();dom.continueJourneyButton.hidden=!safeLoad();},
   onExport:async()=>{
@@ -1172,7 +1281,7 @@ experience = createExperience({aiClient,onAiSettings:()=>window.dispatchEvent(ne
     const blob=await stateStore.exportJourney('ai',current,transcriptStore);const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='落仙-命簿-'+new Date().toISOString().slice(0,10)+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
   },
   onImport:async(file)=>{
-    if(turnBusy)throw new Error('请等待当前回合写入。');if(file.size>64*1024*1024)throw new Error('命簿超过 64 MiB，请保留原档案。');if(!(await experience.requireKey()))throw new Error('请先配置 AI Key。');
+    if(turnBusy)throw new Error('请等待当前回合写入。');if(file.size>64*1024*1024)throw new Error('命簿超过 64 MiB，请保留原档案。');
     if(safeLoad()&&!(await experience.confirmNew()))throw new Error('已取消导入。');
     const imported=await stateStore.importJourney('ai',file,transcriptStore);await saveSession.begin(imported);await enterGame(imported);
   }
@@ -1181,13 +1290,13 @@ $('titleSettingsButton').onclick=()=>experience.openSettings();
 $('gameSettingsButton').onclick=()=>experience.openSettings();
 window.addEventListener('lx-open-settings',()=>experience.openSettings('ai'));
 document.addEventListener('visibilitychange',()=>{
-  if(!document.hidden&&pendingTurns.read(state)?.input?.invocation)lawQueue.schedule();
+  if(!document.hidden)lawQueue.schedule();
   if(!document.hidden&&aftermathWork()&&!turnBusy&&!dom.gameShell.hidden)
     aftermathTimer=setTimeout(()=>resumePendingAftermath(),0);
 });
 const savedAtLoad = safeLoad();
 dom.continueJourneyButton.hidden = !savedAtLoad;
 
-saveUI=createSaveUI({session:saveSession,stateStore,getState:()=>dom.gameShell.hidden?null:state,isBusy:()=>turnBusy||menuBusy||experience.isWriting()||experience.isTransitioning(),requireKey:()=>experience.requireKey(),onLoad:enterGame,onLeave:async target=>{if(target==='close')await exitGame();else returnTitle();},toast:showToast});
+saveUI=createSaveUI({session:saveSession,stateStore,getState:()=>dom.gameShell.hidden?null:state,isBusy:()=>turnBusy||menuBusy||experience.isWriting()||experience.isTransitioning(),onLoad:enterGame,onLeave:async target=>{if(target==='close')await exitGame();else returnTitle();},toast:showToast});
 window.addEventListener('lx:close-request',()=>saveUI.exit('close'));
 if(window.lxNative)window.nativeAction('close-guard').catch(()=>{});

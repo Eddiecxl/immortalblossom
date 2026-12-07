@@ -12,7 +12,50 @@ const normalized = value => String(value ?? '').replace(/[\s\p{P}\p{S}]/gu, '').
 const names = value => [value?.name, value?.title, value?.id].filter(Boolean).map(String);
 const mentions = (text, value) => names(value).some(name => name.length > 1 && text.includes(name));
 const hasClaim = (block, type) => list(block?.claims).filter(claim => claim?.type === type);
-const outsideQuotes=text=>text.replace(/[“「『][^”」』]*[”」』]|"[^"\n]*"/gu,'');
+const QUOTED = /“[^”]*”|「[^」]*」|『[^』]*』|‘[^’]*’|"[^"\n]*"/gu;
+const outsideQuotes = text => text.replace(QUOTED, '');
+const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+function narratorReferences(world) {
+  const playerName = typeof world.player?.name === 'string' ? world.player.name : '';
+  const otherNames = new Set(['characters', 'items', 'locations', 'factions'].flatMap(field => list(world[field])
+    .map(entity => entity?.name).filter(name => typeof name === 'string' && name)));
+  const labels = new Set(['玩家', '主角', '主人公']);
+  if ([...playerName].length >= 2 && !otherNames.has(playerName)) labels.add(playerName);
+  const protectedNames = [...otherNames].filter(name => [...labels].some(label => name.includes(label)));
+  const pattern = new RegExp([...protectedNames, ...labels, '你们', '你', '您']
+    .sort((a, b) => b.length - a.length).map(escapePattern).join('|'), 'gu');
+  return prose => {
+    let thirdPerson = false;
+    let secondPerson = false;
+    const rewrite = text => text.replace(pattern, (label, offset) => {
+      if (otherNames.has(label)) return label;
+      const lead = text.slice(Math.max(0, offset - 14), offset);
+      if (labels.has(label)) {
+        if (/(?:名字|姓名|署名|落款|我叫|姓|叫做|名叫|名为|称作|写着|写有)(?:为|是)?[：:\s]*$/u.test(lead)) return label;
+        thirdPerson = true;
+        return '我';
+      }
+      secondPerson = true;
+      if (label === '你们' || /(?:[说问答喊]|[说问答喊]道|提醒|吩咐)[：:，,]\s*$/u.test(lead)) return label;
+      return '我';
+    });
+    let result = '', cursor = 0;
+    for (const match of prose.matchAll(QUOTED)) {
+      result += rewrite(prose.slice(cursor, match.index)) + match[0];
+      cursor = match.index + match[0].length;
+    }
+    return { text: result + rewrite(prose.slice(cursor)), thirdPerson, secondPerson };
+  };
+}
+
+function hasUnsupportedSystemForecast(prose, packet) {
+  const sentences = outsideQuotes(prose).split(/[。！；\n]/u).filter(sentence => !/[？?]|未必|不一定|并非|不是说/u.test(sentence));
+  const soleRoad = packet.affordances?.roads?.length === 1 ? packet.affordances.roads[0].name : '';
+  return sentences.some(sentence => /(?:你|宿主)(?:必[输败死]|(?:必定|一定|注定)(?:会)?(?:输|败|死|失败))/u.test(sentence)
+    || /唯一(?:的)?(?:退路|生路|活路|出路)/u.test(sentence) && !(soleRoad && sentence.includes(soleRoad)));
+}
+
 function currentActorAssertions(text,actor){
  return text.split(/[。！？!?；;]|[，,](?=但|可是|然而|此刻|这时|现在)/u).filter(part=>mentions(part,actor)
   &&(!/生前|曾经|当年|回忆|记得|想起|说过|梦见|梦中|假如|如果|要是/u.test(part)
@@ -31,13 +74,23 @@ function attributesSpeechTo(text,actor,characters){
  return false;
 }
 export function preparePlayableNarration(world,blocks,packet={}){
- const first=validateAstraNarration(world,blocks,packet);
+ const rewrite=narratorReferences(world?.astraWorld??world??{});
+ let corrected=false;
+ const adjusted=(Array.isArray(blocks)?blocks:[]).map(block=>{
+  if(block?.type!=='narr'||block.engineOwnedPlayerSpeech||typeof block.text!=='string')return block;
+  const {text}=rewrite(block.text);
+  if(text===block.text)return block;
+  corrected=true;
+  return {...block,text};
+ });
+ const first=validateAstraNarration(world,adjusted,packet);
  const removable=new Set(['repeated-opening','repetition','unfinished-player-line','empty-handoff','internal-metric']);
- const bad=new Set(first.errors.filter(e=>removable.has(e.code)).map(e=>e.index));
- const kept=blocks.filter((_,index)=>!bad.has(index));
+ const bad=new Set(first.errors.filter(e=>removable.has(e.code)||e.code==='system-unfounded-forecast'
+  && first.errors.every(other=>other.index!==e.index||other.code===e.code||removable.has(other.code))).map(e=>e.index));
+ const kept=adjusted.filter((_,index)=>!bad.has(index));
  if(!kept.length)return {...first,warnings:[]};
  const checked=validateAstraNarration(world,kept,packet);
- return {...checked,blocks:kept,warnings:first.errors.filter(e=>removable.has(e.code)).map(e=>e.code)};
+ return {...checked,blocks:kept,warnings:[...(corrected?['protagonist-perspective']:[]),...first.errors.filter(e=>bad.has(e.index)).map(e=>e.code)]};
 }
 
 function speakerOf(block, characters) {
@@ -73,6 +126,7 @@ export function validateAstraNarration(world, blocks, packet = {}) {
   const recentText = list(packet?.recentTurns).flatMap(turn => list(turn?.blocks).map(block => normalized(block?.text))).filter(x => x.length >= 12);
   const errors = [];
   const accepted = [];
+  const narrator = narratorReferences(source);
   const firstNarr=candidates.find(b=>b?.type==='narr'&&!b.engineOwnedPlayerSpeech);
   const lastSceneBlock=candidates.filter(b=>b?.type==='dlg'||b?.type==='narr'&&!b.engineOwnedPlayerSpeech).at(-1);
 
@@ -80,6 +134,10 @@ export function validateAstraNarration(world, blocks, packet = {}) {
     const start = errors.length;
     if (!block || typeof block !== 'object' || typeof block.text !== 'string') {
       errors.push({ index, code: 'invalid-block', message: 'Narration block is malformed.' });
+      continue;
+    }
+    if (block.type === 'player' || block.type === 'narr' && block.engineOwnedPlayerSpeech) {
+      accepted.push(block);
       continue;
     }
     const prose = block.text;
@@ -99,8 +157,23 @@ export function validateAstraNarration(world, blocks, packet = {}) {
       if (applied && /(?:言出法随|言灵).{0,16}(?:失败|失效|未生效|没有生效|未能生效|尚未生效|无法生效|无效)|(?:世界|现实).{0,12}(?:没有|并未|未)(?:发生)?(?:改变|变化|改写)/u.test(prose))
         reject('settled-reality-denied', '已由Engine落账的言出法随不能被叙事描述为失败或未改变现实。');
     }
-    if (block.type === 'narr' && /你/u.test(outsideQuotes(prose)))
-      reject('second-person-protagonist', 'Narration addresses the player in second person instead of first person.');
+    if (block.type === 'narr') {
+      const perspective = narrator(prose);
+      if (perspective.secondPerson)
+        reject('second-person-protagonist', '旁白由主角用“我”叙述。保留人物的原话，修正引号外对主角的第二人称。');
+      if (perspective.thirdPerson)
+        reject('third-person-protagonist', '旁白用主角第一人称“我”，不要用主角姓名或“玩家”作第三人称叙事。');
+      if (/(?:^|[。！？；，：\s])我(?:在心里|心中|心里)?(?:心想|暗想|暗自决定|心说|想道)/u.test(outsideQuotes(perspective.text)))
+        reject('invented-protagonist-thought', '不要替主角作决定或写他未表达的心思，只写我可感知的当下。');
+      if (/(?:^|[。！？；，：\s])我(?:低声|轻声|开口|沉声|直接)?(?:说|道|问|答|喊)(?:道)?\s*[，,：:]?\s*[“「『"]/u.test(perspective.text))
+        reject('invented-protagonist-speech', '主角原话由引擎逐字显示，作者不能代主角发言。');
+      if (/系统(?:[^。！？；“「『"]{0,14})(?:开口|说|提醒|插话|声音响起)(?:道)?\s*[：:]\s*[“「『"]/u.test(prose))
+        reject('system-voice-outside-lane', '系统只在 sys 块私下对主角说话，按实际发生顺序放入该块。');
+    }
+    if (block.type === 'dlg' && /(?:我|我们|大家)(?:刚才|方才|也|都|竟|确实){0,3}听[见到](?:了)?[^。！？；]{0,18}(?:脑海|脑中|心里|意识里)[^。！？；]{0,12}系统/u.test(prose))
+      reject('system-voice-overheard', '只有主角听得到脑内系统，人物按自己可听可见的内容接话。');
+    if (block.type === 'sys' && hasUnsupportedSystemForecast(prose, packet))
+      reject('system-unfounded-forecast', '系统预警应基于当前危险。不要把未发生的胜负或逃生选择写成定局。');
     const playerSpeech = normalized(packet?.playerTurn?.speech);
     if (block.type === 'narr' && playerSpeech.length >= 4 && normalized(prose).includes(playerSpeech))
       reject('player-speech-echo', 'Narration repeats the player line already displayed by the Engine.');

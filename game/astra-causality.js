@@ -25,8 +25,21 @@ export function recordCausalEvent(world, source) {
       dimension: text(impact.dimension), delta: clamp(Number(impact.delta) || 0, -1, 1) })),
     witnessIds: [...new Set(source.witnessIds || witnesses)], affiliations: source.affiliations || {}, processed: false, rulePending: true
   };
+  if (source.spreadReports === false) event.spreadReports = false;
   sim.events[event.id] = event;
   return event;
+}
+
+const ITEM_ACTION_LABELS = { item_acquired: '拾取', item_consumed: '使用', item_equipped: '装备' };
+export function recordItemAction(world, action, sourceId = action.id) {
+  const item = world.items[action.itemId];
+  const verb = ITEM_ACTION_LABELS[action.type];
+  if (!item || !verb) return;
+  return recordCausalEvent(world, {
+    id: `${action.id}:item-action`, sourceId, actorId: world.player.id, action: action.type,
+    targetIds: [item.id], locationId: action.locationId, summary: `${world.player.name}${verb}了${item.name}。`,
+    witnessIds: world.player.travel ? [] : undefined, spreadReports: false
+  });
 }
 
 function affinity(npc, entityId, sim, event = null) {
@@ -49,8 +62,10 @@ function observe(world, npc, event, mode, confidence) {
   npc.knowledge.push(event.id);
   npc.knowledge = [...new Set(npc.knowledge)].slice(-80);
   npc.memories ||= [];
-  npc.memories.push({ id: 'memory:' + key, eventId: event.id, minute: world.minute, summary: event.summary,
-    locationId: event.locationId, source: mode, confidence });
+  if (!npc.memories.some(memory => memory?.eventId === event.id)) {
+    npc.memories.push({ id: 'memory:' + key, eventId: event.id, minute: world.minute, summary: event.summary,
+      locationId: event.locationId, source: mode, confidence });
+  }
   npc.memories = npc.memories.slice(-40);
   let appraisal = 0;
   for (const impact of event.impacts) {
@@ -99,14 +114,14 @@ export function propagateCausality(world) {
       if (npc?.alive) observe(world, npc, event, 'witness', 1);
     }
     event.processed = true;
-    if (event.witnessIds.some(id => world.characters[id]?.alive)) spread(world, event, event.locationId, 1, 0);
+    if (event.spreadReports !== false && event.witnessIds.some(id => world.characters[id]?.alive)) spread(world, event, event.locationId, 1, 0);
   }
   const due = sim.pendingReports.filter(row => row.due <= world.minute).slice(0, 32);
   const completed = new Set(due.map(row => row.id));
   sim.pendingReports = sim.pendingReports.filter(row => !completed.has(row.id));
   for (const report of due) {
     const event = sim.events[report.eventId];
-    if (!event || world.locations[report.to]?.destroyed
+    if (!event || event.spreadReports === false || world.locations[report.to]?.destroyed
       || report.from && !world.edges.some(edge => edge.from === report.from && edge.to === report.to && !edge.closed)) continue;
     for (const npc of Object.values(world.characters).filter(row => row.alive && !row.travel && row.locationId === report.to))
       observe(world, npc, event, 'report', report.confidence);

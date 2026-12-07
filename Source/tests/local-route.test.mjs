@@ -110,3 +110,20 @@ test('connection probes each have a fresh transaction after changing keys',async
  await client.testProvider('groq','qwen/qwen3.8-27b');
  assert.ok(transactions.every(Boolean));assert.notEqual(...transactions);
 });
+test('a playable author call skips an existing provider cooldown without sending a second request', async () => {
+  let generations=0;
+  const memory=new Map([['luoxian_beta3_settings',JSON.stringify({requestInterval:10})]]);
+  const storage={getItem:key=>memory.get(key),setItem:(key,value)=>memory.set(key,value)};
+  const fetchImpl=async path=>{
+    if(path==='/api/ai/cloud/status')return new Response(JSON.stringify({configured:{groq:true}}));
+    if(path==='/api/ai/status')return new Response(JSON.stringify({ready:false}));
+    generations++;
+    return new Response(JSON.stringify({text:'有效候选'}));
+  };
+  const client=createV31HybridClient({fetchImpl,storage,clock:()=>100});
+  const context={foregroundMs:500,messages:[{role:'user',content:'你好'}]};
+  assert.equal(await client.narrate({mode:'groq'},context),'有效候选');
+  await assert.rejects(client.narrate({mode:'groq'},{...context,signal:AbortSignal.timeout(60)}),
+    error=>error.code==='AI_FOREGROUND_WAIT');
+  assert.equal(generations,1);
+});

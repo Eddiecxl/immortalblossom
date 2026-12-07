@@ -30,6 +30,23 @@ test('pausing or a long background frame cannot dump the unread paragraph on res
  assert.ok(play.advance(9000).text.length<=3);
  assert.equal(play.advance(9001,{skip:true}).done,true);
 });
+
+test('a punctuation pause does not repeatedly measure the story scroll box', async () => {
+ const element=()=>({children:[],style:{},classList:{add(){},remove(){}},append(...items){this.children.push(...items);},
+  querySelector(tag){return this.children.find(child=>child.tag===tag);},setAttribute(){},addEventListener(){}});
+ const doc={hidden:false,createElement:tag=>({...element(),tag})};
+ let measurements=0, now=0;
+ const target={...element(),ownerDocument:doc,scrollTop:0,clientHeight:500,get scrollHeight(){measurements++;return 100;}};
+ const frames=[];
+ const player=createChroniclePlayer({target,status:element(),skipButton:element(),pauseButton:element(),latestButton:element(),
+  getSpeed:()=>52,frame:run=>frames.push(run)});
+ const playing=player.render([{type:'narr',text:'……乙。'}]);
+ const tick=()=>{const queued=frames.splice(0);now+=16;for(const run of queued)run(now);};
+ for(let index=0;index<12;index++)tick();
+ assert.equal(target.children[0].children[0].textContent,'…');
+ assert.ok(measurements<=1,`scroll box measured ${measurements} times between letters`);
+ player.skip();tick();await playing;
+});
 test('known old default becomes slower while explicit instant/custom preferences survive',()=>{
  assert.equal(upgradeReadingPreferences({textSpeed:38}).textSpeed,52);
  assert.equal(upgradeReadingPreferences({textSpeed:0}).textSpeed,0);

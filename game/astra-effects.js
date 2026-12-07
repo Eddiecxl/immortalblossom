@@ -2,6 +2,7 @@
 import { advanceRealm, realmLabel } from './astra-rules.js';
 import { applyNumericMutation } from './astra-variables.js';
 import { evaluateCondition } from './astra-expression.js';
+import { recordItemAction } from './astra-causality.js';
 
 export function parseGeneratedItem(request) {
   const match = String(request).match(/(?:创造|变出|制造|炼成)\s*(?:一[颗枚件把])?([^：:，。；\s]{2,30})\s*[:：]\s*(.{4,120})/u);
@@ -52,7 +53,7 @@ export function applyStructuredEffect(world, effect) {
   return resolveStructuredEffect(world, effect).summary;
 }
 
-export function consumeGeneratedItem(source, itemId) {
+export function consumeGeneratedItem(source, itemId, { turnId } = {}) {
   const world = structuredClone(source);
   if (world.terminal?.ended || !world.player?.alive) throw new Error('此世已终结，不能使用物品。');
   const item = world.items?.[itemId];
@@ -64,13 +65,16 @@ export function consumeGeneratedItem(source, itemId) {
   if (item.quantity === 0) {
     item.destroyed = true;
     world.player.inventory = world.player.inventory.filter(id => id !== itemId);
+    for (const [slot, id] of Object.entries(world.player.equipment || {})) if (id === itemId) delete world.player.equipment[slot];
   }
-  item.transferHistory ||= [];
-  item.transferHistory.push({ minute: world.minute, from: world.player.id, to: null, source: 'consumed' });
   const summary = `服用${item.name}；${outcomes.map(outcome => outcome.summary).join('；')}`;
-  const event = { id: `consume:${world.minute}:${itemId}`, minute: world.minute, type: 'item_consumed',
+  const id = turnId ? `consume:${turnId}:${itemId}` : `consume:${world.minute}:${itemId}:${item.quantity}`;
+  item.transferHistory ||= [];
+  item.transferHistory.push({ minute: world.minute, from: world.player.id, to: null, source: turnId || id, kind: 'consumed', quantity: 1 });
+  const event = { id, minute: world.minute, type: 'item_consumed',
     itemId, locationId: world.player.locationId, actors: [world.player.id], summary,
     applied: outcomes.some(outcome => outcome.applied), outcomes, playerWitnessed: true, major: true };
   world.history.push(event);
+  recordItemAction(world, event, turnId || id);
   return { world, event, summary };
 }

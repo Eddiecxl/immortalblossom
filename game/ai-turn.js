@@ -26,7 +26,9 @@ import { ensureDeterministicSchedules, estimateTurnMinutes, previewTemporalAdvan
 import { runAstraWorldTurn } from './astra-turn.js';
 import {runAstraAftermath} from './astra-aftermath.js';
 import { compileAstraContext } from './astra-context.js';
-import {hasInternalMetric} from './astra-narrative-style.js';
+import { recallOpenRealityLaws } from './astra-open-law.js';
+import { hasInternalMetric, PRIVATE_SYSTEM_VOICE } from './astra-narrative-style.js';
+import { GAMEPLAY_AUTHOR_TIMEOUT_MS } from './beta4/request-gate.js';
 
 const WORLD_BIBLE = `你是中文修仙文字游戏《落仙》的唯一叙事作者。本回合绝不能使用本地预写剧情作后备。
 规则：
@@ -304,8 +306,8 @@ export function buildSystemCompanionMessages(source, input) {
   if (state.astraWorld) {
     const packet = compileAstraContext(state, input);
     return [
-      { role: 'system', content: '你是与宿主一起穿越的伴行系统。只根据 Engine 世界事实直接回答宿主；不知道的秘密明确说不知道。系统对话冻结外界时间，不改变人物、任务、地点或物品。保持自然、简短、有性格。内部数值、评分与操作代码只用于面板，不能读给宿主；用伤势、险情、态度来说明。不要每次复述地点、宿主我在或结尾问选哪个。只返回严格 JSON：{"blocks":[{"type":"sys","text":"..."}]}。' },
-      { role: 'user', content: `此刻世界事实：${JSON.stringify(packet)}\n近期同行对话：${JSON.stringify((state.systemCompanion?.dialogueMemory || []).slice(-4))}\n宿主：${cleanText(input, 180)}` }
+      { role: 'system', content: PRIVATE_SYSTEM_VOICE+'\n只根据命簿事实直接回答刚问的事。系统对话冻结外界时间，不改变人物、任务、地点或物品。内部评分和操作代码留在面板。避免复述地点、自报在线或固定结尾。只返回严格 JSON：{"blocks":[{"type":"sys","text":"..."}]}。' },
+      { role: 'user', content: `此刻世界事实：${JSON.stringify(packet)}\n近期同行对话：${JSON.stringify((state.systemCompanion?.dialogueMemory || []).slice(-4))}\n宿主：${cleanText(input, 2000)}` }
     ];
   }
   const companion = state.systemCompanion || {};
@@ -770,6 +772,7 @@ export function createAiTurnRunner({ aiClient, transcriptStore, stateStore, now 
               try{
                 const raw = await aiClient.narrate(settings, {
                   requestType: 'system', transactionId: attempt?txId+':format-repair':txId, signal, protectBudget: true,
+                  ...(settings.exactPlayerInput?{foregroundMs:GAMEPLAY_AUTHOR_TIMEOUT_MS}:{}),
                   ...(attempt?{maxTokens:600}:{}),
                   messages: [...buildSystemCompanionMessages(nextState, cleanInput),...(attempt?[{role:'user',content:'上一条回复格式不完整。用一两句自然中文回应，并输出完整闭合的JSON：{"blocks":[{"type":"sys","text":"正文"}]}。'}]:[])]
                 });
@@ -778,13 +781,21 @@ export function createAiTurnRunner({ aiClient, transcriptStore, stateStore, now 
             }
             if(nextState.astraWorld&&answer.blocks.some(b=>hasInternalMetric(b.text))){
               const repaired=await aiClient.narrate(settings,{requestType:'system',transactionId:txId+':style-repair',signal,protectBudget:true,
+                ...(settings.exactPlayerInput?{foregroundMs:GAMEPLAY_AUTHOR_TIMEOUT_MS}:{}),
                 messages:[...buildSystemCompanionMessages(nextState,cleanInput),{role:'user',content:'上一候选朗读了内部评分。用自然的伤势、险情、人物态度直接回答这次问题，不写内部数值，不改变事实。'}]});
               answer={handled:true,blocks:systemBlocksFromRaw(repaired,nextState)};
               if(answer.blocks.some(b=>hasInternalMetric(b.text)))throw Object.assign(Error('系统回应仍包含内部评分；原话保留，请重试。'),{code:'AI_NARRATIVE_INVALID'});
             }
           } catch (error) {
-            // A provider failure is not an authored companion response.
-            throw error;
+            if (!settings.openInputOutcomes || !nextState.astraWorld || signal?.aborted || error?.code==='AI_CANCELLED') throw error;
+            const world = nextState.astraWorld;
+            const locationId = world.player.travel ? null : world.player.locationId;
+            const law = recallOpenRealityLaws(world,cleanInput,{locationId,npcIds:[]}).find(item => item.explicitMatch);
+            const local = law ? null : answerSystemQuery(nextState,cleanInput);
+            const location = world.locations[locationId]?.name;
+            const text = law ? `宿主，命簿还记着这条已生效的敕令：「${law.declaration}」。`
+              : location ? `我听着呢。你此刻在${location}，这句话我先记下。` : '我听着呢。你仍在路上，这句话我先记下。';
+            answer = { handled:true, engine:true, blocks:local?.handled ? local.blocks : [{type:'sys',text}] };
           }
         }
         // Even deterministic panel answers belong to the companion's ongoing
@@ -792,7 +803,7 @@ export function createAiTurnRunner({ aiClient, transcriptStore, stateStore, now 
         nextState = rememberCompanionDialogue(nextState, cleanInput, answer.blocks);
         const turn = {
           id: txId, kind: 'system', userText: cleanInput,
-          provider: settings.provider || 'system', model: settings.model || '',
+          provider: answer.engine ? 'engine' : settings.provider || 'system', model: answer.engine ? '' : settings.model || '',
           blocks: answer.blocks, createdAt: new Date(now()).toISOString()
         };
         throwIfCancelled(signal);

@@ -46,6 +46,37 @@ test('mercy is a modifier, while negated attacks are not actions; pronouns resol
  assert.equal(parseCombatAction(w,'挥拳攻击她').actorId,n.id);
  n.travel={from:w.player.locationId,to:'loc:liuhe'};assert.throws(()=>parseCombatAction(w,'攻击她'),/在场/u);
 });
+test('directed slaps, kicks and punches are parsed as player attempts without treating claims or NPC actions as strikes',()=>{
+ const {w,n}=setup();w.flags.conversation={npcId:n.id,locationId:w.player.locationId};
+ for(const [text,kind] of [['我扇了林小满一巴掌','slap'],['给林小满一个耳光','slap'],
+  ['试着一巴掌扇向她','slap'],['我一脚踹向林小满','kick'],['抬手打林小满一拳','punch']]){
+  const action=parseCombatAction(w,text);assert.equal(action?.actorId,n.id,text);assert.equal(action.unarmedStrike,kind,text);
+ }
+ for(const text of ['我没有扇林小满一巴掌','我只是说我扇了林小满一巴掌','林小满扇了我一巴掌','如果我扇她一巴掌？'])assert.equal(parseCombatAction(w,text),null,text);
+ n.travel={from:w.player.locationId,to:'loc:elsewhere'};
+ assert.throws(()=>parseCombatAction(w,'给林小满一个耳光'),/在场/u);
+});
+test('an overwhelming defender can parry a slap without a fabricated hit or injury',()=>{
+ const {w,n}=setup();n.cultivation={realm:'tribulation',level:1};n.personality='cautious';n.health=n.maxHealth=100;
+ const health=w.player.health;const injuries=structuredClone(n.injuries||[]);
+ const action=parseCombatAction(w,'我扇林小满一巴掌');assert.ok(action);
+ const result=resolveCombatExchange(w,action,'weak-slap');
+ assert.equal(result.outcome,'parried');assert.equal(result.damageToNpc,0);assert.equal(result.damageToPlayer,0);
+ assert.equal(n.health,100);assert.equal(w.player.health,health);assert.deepEqual(n.injuries||[],injuries);
+ assert.match(result.summary,/挡|格开/u);assert.ok(n.relationships.player<0);
+});
+test('a hostile overwhelming defender counters once and a comparable target actually takes a light hit',()=>{
+ const {w,n}=setup();n.cultivation={realm:'tribulation',level:1};n.relationships.player=-50;n.health=n.maxHealth=100;
+ const before=w.player.health;const action=parseCombatAction(w,'朝林小满扇一巴掌');assert.ok(action);
+ const result=resolveCombatExchange(w,action,'weak-slap-counter');
+ assert.equal(result.outcome,'countered');assert.equal(result.damageToNpc,0);assert.ok(result.damageToPlayer>0);
+ assert.equal(w.player.health,before-result.damageToPlayer);assert.equal(w.player.alive,true);assert.equal(n.health,100);
+ assert.deepEqual(resolveCombatExchange(w,action,'weak-slap-counter'),result);assert.equal(w.player.health,before-result.damageToPlayer);
+ const peer=setup();peer.n.health=peer.n.maxHealth=100;
+ const peerAction=parseCombatAction(peer.w,'给林小满一巴掌');assert.ok(peerAction);
+ const hit=resolveCombatExchange(peer.w,peerAction,'peer-slap');
+ assert.equal(hit.outcome,'hit');assert.ok(hit.damageToNpc>0);assert.equal(peer.n.health,100-hit.damageToNpc);assert.equal(peer.n.alive,true);
+});
 test('recorded multi-charge protection is depleted rather than discarding a whole item on first charge',()=>{
  const {w,n}=setup();n.cultivation={realm:'tribulation',level:1};const id='item:two-lives';
  w.items[id]={id,name:'两仪护符',ownerId:'player',quantity:1,effects:[{type:'prevent_lethal',charges:2,restoreHealth:20}],destroyed:false,transferHistory:[]};w.player.inventory.push(id);

@@ -14,12 +14,16 @@ export function transferOwnedItem(world,op,sourceId){
   if(!item||item.destroyed||item.quantity<=0||item.ownerId!==from?.id||!from?.inventory?.includes(item.id)
     ||!Array.isArray(to?.inventory)||to.alive===false||from.id===to.id)fail('物品转移的所有权或人物无效。');
   from.inventory=from.inventory.filter(id=>id!==item.id);
+  for(const [slot,equipped] of Object.entries(from.equipment||{}))if(equipped===item.id)delete from.equipment[slot];
   to.inventory=[...new Set([...to.inventory,item.id])];
   item.ownerId=to.id;item.locationId=to.locationId;
   item.transferHistory||=[];
   item.transferHistory.push({from:from.id,to:to.id,minute:world.minute,source:sourceId});
-  recordCausalEvent(world,{id:sourceId+':transfer:'+item.id,actorId:from.id,targetIds:[to.id],action:'give',
-    locationId:world.player.locationId,summary:from.name+'将'+item.name+'交给'+to.name+'。',
+  const together=!from.travel&&!to.travel&&from.alive!==false&&from.locationId&&from.locationId===to.locationId;
+  recordCausalEvent(world,{id:`${sourceId}:transfer:${item.id}:${item.transferHistory.length}`,sourceId,
+    actorId:from.id,targetIds:[to.id,item.id],action:'give',locationId:to.locationId||from.locationId||world.player.locationId,
+    witnessIds:together?undefined:[],spreadReports:together?undefined:false,
+    summary:together?`${from.name}将${item.name}交给${to.name}。`:`${item.name}从${from.name}转归${to.name}。`,
     impacts:[{entityId:to.id,dimension:'resources',delta:0.2}]});
 }
 function changeState(world,offer,state,sourceId,reason){

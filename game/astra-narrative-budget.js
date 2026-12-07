@@ -95,8 +95,9 @@ export function compactNarrativePacket(source,{maxChars=7000}={}) {
     const optional=['history','recentHistory','dueEvents','rumors',...(!recalling?['recalledSummaries','memories']:[])];
     if(optional.some(key=>removeOne(key,row=>!essential(row))))continue;
     if(!recalling&&packet.recentTurns.length>1){packet.recentTurns.shift();continue;}
+    if(packet.simulationFacts?.openLaws?.length>1){packet.simulationFacts.openLaws.pop();continue;}
     const memories=!recalling&&(packet.presentNpcs||[]).find(npc=>npc.memories?.length>2)?.memories;
-    if(memories){memories.shift();continue;}
+    if(memories){memories.splice(1,1);continue;}
     // Never silently erase the target, a consent/ownership dependency or recalled
     // evidence to manufacture a request that fits. The caller preserves input.
     throw Object.assign(Error('本轮关键事实超过叙事预算；输入和世界保留，请缩小本轮涉及范围。'),{code:'AI_INPUT_BUDGET'});

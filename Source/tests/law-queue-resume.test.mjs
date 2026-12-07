@@ -14,3 +14,15 @@ test('a readiness race that declines submission retains automatic retry',async()
  let timer,calls=0;const p={id:'same',input:{invocation:true,action:'言出法随：一个新概念'}};const q=createLawQueueResume({getState:()=>({journeyId:'a',revision:1}),readPending:()=>p,isReady:()=>true,submit:async()=>++calls===1?undefined:true,setTimer:fn=>(timer=fn,1),clearTimer:()=>{}});
  q.schedule();await timer();assert.equal(calls,1);await timer();assert.equal(calls,2);
 });
+
+test('automatic recovery never submits a terminal draft awaiting the player', async () => {
+ let fire, paused = false, calls = 0;
+ const law = {id:'saved', input:{action:'言出法随：恢复气血',invocation:true}};
+ const queue = createLawQueueResume({getState:()=>({journeyId:'a',revision:1}),
+   readPending:()=>({...law,paused}),isReady:()=>true,submit:async()=>{calls++;},
+   setTimer:fn=>(fire=fn,1),clearTimer:()=>{}});
+ queue.schedule();
+ paused = true;
+ await fire();
+ assert.equal(calls,0);
+});

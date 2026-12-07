@@ -19,6 +19,17 @@ test('player speech appears once even when narration embeds the same quoted line
   assert.match(displayed[1].text, /掌心清晰可见/);
 });
 
+test('marked player input preserves exact Unicode and whitespace once in each original channel', () => {
+  const exact = [
+    { type:'player', inputChannel:'speech', text:'  那是「山𠀀」吗？\n\n　我在等。  ' },
+    { type:'player', inputChannel:'action', text:'　绕到门后。\n再等。  ' },
+    { type:'player', inputChannel:'reality', text:' 令窗边亮起微光。\n  ' }
+  ];
+  const result = projectTurnBlocks([...exact,{type:'narr',text:'风从窗外吹来。'}], exact[0].text);
+  assert.deepEqual(result.filter(row=>row.player).map(({type,inputChannel,text})=>({type,inputChannel,text})),exact);
+  assert.equal(result.length,4);
+});
+
 test('turn summary is derived from Engine changes and survives as a stored field', () => {
   const before = { minute: 360, player: { locationId: 'a', health: 100, wealth: 1 },
     locations: { a: { name: '河阳城' } }, quests: {}, characters: {} };

@@ -18,6 +18,10 @@ export function worldEntity(world, id) {
   if (Object.hasOwn(world.simulation?.experiences || {}, id)) return world.simulation.experiences[id];
   return null;
 }
+function conditionEntity(world, id) {
+  const laws = world.simulation?.openLaws || {};
+  return worldEntity(world, id) || (Object.hasOwn(laws, id) ? laws[id] : null);
+}
 const OPS = new Set(['all', 'any', 'not', 'eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'exists']);
 export function validateCondition(condition, depth = 0) {
   assertSafeData(condition);
@@ -51,7 +55,7 @@ export function validateConditionReferences(world, condition, allowedBindings = 
           || ![world.player, ...Object.values(world.characters), ...Object.values(world.factions)].some(entity => readPath(entity, spec.field)))
           throw new Error('条件的运行时绑定或字段未注册。');
       } else {
-        const entity = worldEntity(world, spec.entityId);
+        const entity = conditionEntity(world, spec.entityId);
         if (!entity || !readPath(entity, spec.field)) throw new Error('条件引用了不存在的实体或字段。');
       }
     }
@@ -65,7 +69,7 @@ export function evaluateCondition(world, condition, bindings = {}) {
   const read = spec => {
     if (!spec || typeof spec !== 'object') return spec;
     const id = spec.entityId.startsWith('$') ? bindings[spec.entityId.slice(1)] : spec.entityId;
-    let value = worldEntity(world, id);
+    let value = conditionEntity(world, id);
     for (const part of spec.field.split('.')) {
       if (!value || !Object.hasOwn(value, part)) return undefined;
       value = value[part];

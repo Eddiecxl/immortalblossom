@@ -2,9 +2,9 @@ import { assertSafeData, worldEntity, validateCondition, validateConditionRefere
 import { ensureSimulation, recordCausalEvent, captureWorldChanges, companionNotification, isSpeculativeInput } from './astra-causality.js';
 import { applyNumericMutation } from './astra-variables.js';
 import { resolveStructuredEffect, consumeGeneratedItem } from './astra-effects.js';
-import { killNpc, relocateRealityActor, resurrectRealityNpc,destroyLocation } from './astra-reality.js';
+import { killNpc, relocateRealityActor, resurrectRealityNpc,destroyLocation, planKnownRealityEffect } from './astra-reality.js';
 import { rewriteCultivation } from './astra-rules.js';
-import {explicitRealityStatement} from './astra-reality-intent.js';
+import { explicitRealityStatement, realityClauseEffectText } from './astra-reality-intent.js';
 import { checkTerminalWorld } from './astra-terminal.js';
 import { reconcileQuestArcs, respondQuestArc } from './astra-quests.js';
 import { transferOwnedItem, offerCommitment, respondCommitment } from './astra-commitments.js';
@@ -13,6 +13,8 @@ import {proposeStory,respondStory,reconcileStories} from './astra-story.js';
 import{recordRealityExperience}from './astra-experience.js';
 import{resolveAstraPronouns}from './astra-interaction.js';
 export { evaluateCondition } from './astra-expression.js';
+export const MAX_WORLD_PLAN_OPERATIONS = 24;
+export const MAX_WORLD_PLAN_CHARS = 18000;
 
 const domains = { character: 'characters', faction: 'factions', location: 'locations', item: 'items' };
 const clean = (value, max = 400) => String(value || '').replace(/[<>\u0000-\u001f]/gu, '').trim().slice(0, max);
@@ -259,10 +261,36 @@ function social(world, op, context) {
   if (delta) npc.currentPlan = { id: 'plan:' + id, type: delta < 0 ? 'avoid' : 'support',
     state: 'pending', targetId: 'player', causeEventId: id, confidence: 0.8, createdAt: world.minute };
 }
+function expectedRealityUpdate(world, text) {
+  const expected = planKnownRealityEffect(world, text)?.numericMutation;
+  if (expected) {
+    const { id, field, operation, value } = expected;
+    return { id, field, value: operation === 'delta' ? Number(worldEntity(world, id)?.[field]) + value : value };
+  }
+  const rename = text.match(/^(?:让|使|令|把|将)\s*(.+?)(?:的名字(?:改为|改成|设为|变成)|改名为|改名叫|更名为)\s*([^，,。；;！!？?\n]+)$/u);
+  if (!rename) return null;
+  const [, subject, name] = rename;
+  const matches = /^(?:我|自己|本人|主角)$/u.test(subject.trim()) ? [world.player]
+    : [world.player, ...Object.values(world.characters)].filter(actor => actor.name === subject.trim());
+  if (matches.length !== 1) return null;
+  const value = name.trim().replace(/^(?:“([^”]+)”|「([^」]+)」|"([^"]+)")$/u, '$1$2$3');
+  return value.length <= 60 ? { id:matches[0].id, field:'name', value } : null;
+}
+
+function validateExactRealityClause(world, clause, operations) {
+  const expected = expectedRealityUpdate(world, realityClauseEffectText(clause.text));
+  if (!expected) return;
+  const { id, field, value } = expected;
+  const [update] = operations;
+  if (operations.length !== 1 || update.type !== 'entity.update' || update.targetId !== id
+    || Object.keys(update.changes || {}).length !== 1 || update.changes?.[field] !== value)
+    fail(`第 ${clause.id} 段的提案与原指令不一致，请按指定对象、字段和值重新生成。`);
+}
+
 export function applyWorldPlan(source, plan, context) {
   assertSafeData(plan);
   if (!context?.turnId || !['ordinary', 'reality'].includes(context.mode)) fail('提案缺少回合或执行范围。');
-  if (JSON.stringify(plan).length > 18000 || !Array.isArray(plan?.operations) || plan.operations.length > 24)
+  if (JSON.stringify(plan).length > MAX_WORLD_PLAN_CHARS || !Array.isArray(plan?.operations) || plan.operations.length > MAX_WORLD_PLAN_OPERATIONS)
     fail('提案超出本轮有界预算。');
   if (context.mode === 'reality' && plan.operations.some(op => op.type === 'concept.defer')
     && plan.operations.some(op => op.type !== 'concept.defer'))
@@ -277,7 +305,11 @@ export function applyWorldPlan(source, plan, context) {
   const eventStart = new Set(Object.keys(sim.events));
   const consumed = new Set();
   const changedOperations = [];
-  for (const op of plan.operations) {
+  const clauseAt = new Map((context.realityClauses || []).map((clause, index) =>
+    [plan.coverage[index].operationIndexes[0], { clause, indexes:plan.coverage[index].operationIndexes }]));
+  for (const [index, op] of plan.operations.entries()) {
+    const covered = clauseAt.get(index);
+    if (covered) validateExactRealityClause(world, covered.clause, covered.indexes.map(i => plan.operations[i]));
     const beforeTarget = op.type === 'entity.update' ? JSON.stringify(worldEntity(world, op.targetId)) : null;
     sim = ensureSimulation(world);
     authorizeScope(world, op, context);
@@ -316,7 +348,7 @@ export function applyWorldPlan(source, plan, context) {
         const item = world.items[op.itemId];
         if (context.mode !== 'reality' && (!item || !actionNamesItem(context,item,inputAction(context))
           || !/用|服|吞|吃/u.test(inputAction(context)))) fail('物品使用未获动作授权。');
-        const used = consumeGeneratedItem(world, op.itemId);
+        const used = consumeGeneratedItem(world, op.itemId, { turnId: context.turnId });
         Object.assign(world, used.world); break;
       }
       case 'rule.upsert': {
@@ -421,8 +453,16 @@ export function settleWorldRules(world, events) {
     next.rewardPending=false;
     next.state = 'completed'; next.updatedAt = world.minute;
     next.earnedRewards = [...next.rewards];
-    draft.history.push({ id: quest.id + ':completed', minute: world.minute, type: 'quest_state',
-      locationId: quest.targetLocationId, actors: ['player', quest.giverId], summary: quest.title + '完成，奖励已经兑现。', playerWitnessed: true, major: true });
+    next.stateHistory ||= [];
+    next.stateHistory.push({ minute: world.minute, from: quest.state, to: 'completed', cause: 'reward settled' });
+    const id = `${quest.id}:completed`;
+    const summary = `${quest.title}完成，奖励已经兑现。`;
+    const locationId = draft.player.locationId;
+    const witnessIds = present(draft, quest.giverId) ? [quest.giverId] : [];
+    draft.history.push({ id, minute: world.minute, type: 'quest_state', questId: quest.id,
+      locationId, actors: ['player', quest.giverId].filter(Boolean), summary, playerWitnessed: true, major: true });
+    recordCausalEvent(draft, { id, actorId: quest.giverId || 'world:quests', targetIds: [quest.id, 'player'],
+      action: 'quest_completed', locationId, summary, sourceId: quest.id, witnessIds, spreadReports: false });
     companionNotification(draft, quest.id + ':completed', '宿主，' + quest.title + '已经办成，奖励也记到账上了。', quest.id);
     Object.assign(world, draft);
   }

@@ -2,6 +2,7 @@ import {consumeGeneratedItem} from './astra-effects.js';
 import {ITEM_TEMPLATES} from './astra-content.js';
 import {respondCommitment} from './astra-commitments.js';
 import {reconcileQuestArcs} from './astra-quests.js';
+import {recordItemAction} from './astra-causality.js';
 const family=item=>String(item.templateId||'').split(':')[1]||item.category;
 const medicine=new Set(['herb','medicine','heart-elixir','healing-pill','qi-pill']);
 const weapons=new Set(['training-staff','short-knife','sword','saber','flying-sword','bow','spear','seal-blade','escort-saber','hunting-bow','soul-bell','life-artifact']);
@@ -59,7 +60,9 @@ export function useAstraInventory(source,command,{turnId='inventory:'+Date.now()
    summary=command.action==='accept'?'我接过'+item.name+'，将它收好。':'我谢绝了这份赠予，'+item.name+'仍留在对方手中。';
   }
   reconcileQuestArcs(world);
-  const event={id:turnId,type:command.action==='decline'?'item_declined':'item_acquired',minute:world.minute,locationId:player.locationId,actors:[player.id],itemId:item.id,summary,playerWitnessed:true};world.history.push(event);return {world,event,summary};
+  const event={id:turnId,type:command.action==='decline'?'item_declined':'item_acquired',minute:world.minute,locationId:player.locationId,actors:[player.id],itemId:item.id,summary,playerWitnessed:true};world.history.push(event);
+  if(command.action==='take')recordItemAction(world,event);
+  return {world,event,summary};
  }
  const matches=Object.values(world.items).filter(i=>!i.destroyed&&i.quantity>0&&i.ownerId===player.id&&player.inventory.includes(i.id)&&(command.itemId?i.id===command.itemId:i.name===command.name));
  if(matches.length>1)throw Error('持有多件同名物品，请在背包中指定其中一件。');
@@ -67,7 +70,7 @@ export function useAstraInventory(source,command,{turnId='inventory:'+Date.now()
  const type=command.action,kind=family(item);let summary='';
  if(!itemUsageOptions(world,item).some(o=>o.action===type&&!o.disabled))throw Error('这是材料或被动道具，不能按消耗品使用；请查看用途。');
  if(type==='use'){
-  if(item.generated)return consumeGeneratedItem(world,item.id);
+  if(item.generated)return consumeGeneratedItem(world,item.id,{turnId});
   if(kind==='qi-pill'){
    player.maxSpirit=Number(player.maxSpirit)||30;player.spirit=Number.isFinite(player.spirit)?player.spirit:player.maxSpirit;
    if(player.spirit>=player.maxSpirit)throw Error('灵力已满，无需浪费丹药。');player.spirit=Math.min(player.maxSpirit,player.spirit+20);
@@ -76,7 +79,7 @@ export function useAstraInventory(source,command,{turnId='inventory:'+Date.now()
    player.health=Math.min(player.maxHealth,player.health+30);player.physicalCondition=player.health===player.maxHealth?'healthy':player.health/player.maxHealth<=.25?'critically_injured':'injured';if(player.health===player.maxHealth)player.injuries=[];
   }
   item.quantity--;item.destroyed=item.quantity<=0;if(item.destroyed)player.inventory=player.inventory.filter(id=>id!==item.id);
-  item.transferHistory||=[];item.transferHistory.push({minute:world.minute,from:player.id,to:null,source:turnId});summary=kind==='qi-pill'?'丹药化开，枯涩的灵力渐渐续上。':'药力渐渐化开，身上的疼痛轻了些。';
+  item.transferHistory||=[];item.transferHistory.push({minute:world.minute,from:player.id,to:null,source:turnId,kind:'consumed',quantity:1});summary=kind==='qi-pill'?'丹药化开，枯涩的灵力渐渐续上。':'药力渐渐化开，身上的疼痛轻了些。';
  }else if(type==='equip'){
   player.equipment||={};player.equipment[item.category==='armor'?'armor':item.category==='accessory'?'accessory':'weapon']=item.id;summary='我将'+item.name+'装备妥当，接下来的交锋会用上它。';
  }else if(type==='read'){
@@ -84,5 +87,7 @@ export function useAstraInventory(source,command,{turnId='inventory:'+Date.now()
  }else{
   const template=ITEM_TEMPLATES.find(t=>t.id===item.templateId);summary=item.description||({talisman:'随身持有即可在致命攻击时护住性命，触发后会消耗。',rope:'可用于攀援、捆扎或具体任务；查看并不消耗绳索。','iron-ore':'这是锻造材料，交付或制作时才会使用。'}[kind])||'这件'+(template?.name||item.name)+'仍归我持有。它可用于对应的装备、任务、交易或制作，不会因查看而消耗。';
  }
- const event={id:turnId,type:type==='use'?'item_consumed':type==='read'?'item_read':type==='equip'?'item_equipped':'item_inspected',minute:world.minute,locationId:player.locationId,actors:['player'],itemId:item.id,summary,playerWitnessed:true};world.history.push(event);return {world,event,summary};
+ const event={id:turnId,type:type==='use'?'item_consumed':type==='read'?'item_read':type==='equip'?'item_equipped':'item_inspected',minute:world.minute,locationId:player.locationId,actors:['player'],itemId:item.id,summary,playerWitnessed:true};world.history.push(event);
+ if(type==='use'||type==='equip')recordItemAction(world,event);
+ return {world,event,summary};
 }

@@ -114,7 +114,6 @@
             <div class="law-core">言</div>
             <div><strong>言出法随</strong><small id="lawCount">已兑现 0 条</small></div>
           </div>
-          <p class="system-line" id="systemLine">雨落旧瓦，柴门之外，命途尚未展开。</p>
         </section>
 
         <section class="xian-card system-dock">
@@ -125,10 +124,11 @@
             <span><small>天气</small><b id="weatherValue">细雨</b></span>
             <span><small>回合</small><b id="turnValue">0</b></span>
           </div>
-          <div class="system-feed" id="systemFeed" aria-live="polite"><p class="sys-msg">系统在线。你继续说，我会盯着时间、人物和局势。</p></div>
+          <div class="system-feed" id="systemFeed" role="log" aria-label="系统侧栏" aria-live="off" tabindex="0"></div>
+          <div class="system-actions" id="systemDockActions" hidden></div>
           <div class="system-dock-compose">
-            <textarea id="systemDockInput" rows="2" maxlength="1200" placeholder="随时问系统…"></textarea>
-            <button type="button" id="systemDockSend" title="发送给系统">↗</button>
+            <textarea id="systemDockInput" rows="2" maxlength="1200" aria-label="问系统" placeholder="随时问系统…"></textarea>
+            <button type="button" id="systemDockSend" aria-label="发送给系统">↗</button>
           </div>
         </section>
 
@@ -175,19 +175,20 @@
             <label class="reality-row speech-row primary-speech">
               <span class="reality-mark">言</span>
               <span class="reality-copy"><b>说话</b><small>默认输入 · 逐字属于顾长生 · AI 不可改写或代说</small></span>
-              <textarea id="speechInput" maxlength="1200" rows="3" placeholder="直接说你想说的话…"></textarea>
+              <textarea id="speechInput" rows="3" aria-label="说话" placeholder="直接说你想说的话…"></textarea>
             </label>
             <details class="action-details" id="actionDetails">
               <summary><span>行</span><b>动作（可选）</b><small>需要时再展开</small></summary>
               <label class="reality-row action-row">
                 <span class="reality-mark">行</span>
                 <span class="reality-copy"><b>动作</b><small>只补充你正在做什么；世界会判断结果</small></span>
-                <textarea id="actionInput" maxlength="1800" rows="2" placeholder="例：靠在门边听外面的脚步。"></textarea>
+                <textarea id="actionInput" rows="2" aria-label="动作" placeholder="例：靠在门边听外面的脚步。"></textarea>
               </label>
             </details>
           </div>
+          <p class="system-line" id="systemLine" role="status">雨落旧瓦，柴门之外，命途尚未展开。</p>
           <div class="composer-footer">
-            <div class="input-hints"><span>Enter 发送 · Shift+Enter 换行</span><span>默认焦点永远回到“说话”</span><span>系统在左侧常驻</span></div>
+            <div class="input-hints"><span>Enter 发送 · Shift+Enter 换行</span></div>
             <div class="composer-actions">
               <button type="button" class="system-chat-button" id="systemChatButton"><span>问系统</span></button>
               <button type="button" class="law-invoke-button" id="lawInvokeButton" aria-label="开启言出法随">
@@ -235,11 +236,12 @@
   </aside>
 
   <div class="system-chat-layer" id="systemChatLayer" hidden>
-    <section class="system-chat-card">
-      <header><div><small>META SYSTEM · 时间冻结</small><h2>系统对话</h2></div><button type="button" id="closeSystemChat">×</button></header>
+    <section class="system-chat-card" role="dialog" aria-modal="true" aria-labelledby="systemChatTitle">
+      <header><div><small>META SYSTEM · 时间冻结</small><h2 id="systemChatTitle">系统对话</h2></div><button type="button" id="closeSystemChat" aria-label="关闭系统对话">×</button></header>
       <p>这里的对话不会推进世界时间，也不会被当成顾长生在现实中说出口的话。</p>
-      <textarea id="systemInput" maxlength="1600" rows="4" placeholder="问系统，例如：我现在在哪里？赵天霸还有多久会到？"></textarea>
-      <div class="system-chat-response" id="systemChatResponse">系统在此。外界时间已冻结。</div>
+      <textarea id="systemInput" maxlength="1600" rows="4" aria-label="给系统的话" placeholder="问系统，例如：我现在在哪里？赵天霸还有多久会到？"></textarea>
+      <div class="system-chat-response" id="systemChatResponse" role="log" aria-label="系统对话记录" aria-live="off" tabindex="0"></div>
+      <div class="system-actions" id="systemArchiveActions" hidden></div>
       <footer><button type="button" id="sendSystemButton">询问系统</button></footer>
     </section>
   </div>
@@ -249,18 +251,18 @@
       <span></span><span></span><span></span><span></span><span></span><span></span>
       <span></span><span></span><span></span><span></span><span></span><span></span>
     </div>
-    <section class="law-card">
-      <button type="button" class="law-close" id="lawCloseButton">×</button>
+    <section class="law-card" role="dialog" aria-modal="true" aria-labelledby="lawTitle">
+      <button type="button" class="law-close" id="lawCloseButton" aria-label="关闭言出法随">×</button>
       <div class="law-halo" aria-hidden="true"></div>
       <div class="law-emblem"><span>言</span><i>天命敕令</i></div>
       <header>
-        <small>HEAVENLY DECREE · 言灵绝对成立</small>
-        <h2>言出法随</h2>
-        <p>写下结果。世界引擎会把它完整实现；愿望越大，因果代价越重，代价会在对应等级内随机落定。</p>
+        <small>HEAVENLY DECREE</small>
+        <h2 id="lawTitle">言出法随</h2>
+        <p>写清要改变的对象、每段结果和先后顺序。敕令由命簿核对后结算，愿望越大，因果代价越重。</p>
       </header>
       <div class="law-input-frame">
         <span class="law-input-rune left">敕</span>
-        <textarea id="lawInput" maxlength="1795" rows="5" placeholder="写清要改变的对象、范围和结果，例如：让我直接踏入筑基境。"></textarea>
+        <textarea id="lawInput" rows="5" aria-label="敕令原文" aria-describedby="lawCostHint" placeholder="例：恢复我的气血，然后将我的财富增加10。"></textarea>
         <span class="law-input-rune right">成</span>
       </div>
       <div class="law-scale-row">
@@ -272,7 +274,7 @@
         <i></i>
         <span><b>天命</b><small>世界级愿望</small></span>
       </div>
-      <div class="law-cost-hint" id="lawCostHint">代价未结算 · 结果必定实现 · 不会直接以死亡抵消愿望</div>
+      <div class="law-cost-hint" id="lawCostHint" aria-live="polite"></div>
       <footer>
         <button type="button" class="law-cancel" id="lawCancelButton">收回此念</button>
         <button type="button" class="law-submit" id="lawSubmitButton"><i>✦</i><span>敕令此世</span><i>✦</i></button>

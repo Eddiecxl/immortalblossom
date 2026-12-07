@@ -63,3 +63,31 @@ test('an old in-flight aftermath cannot overwrite a newer save branch',async()=>
  const newer=structuredClone(first.state);newer.revision++;newer.astraWorld.player.name='新分支';stateStore.saveAuto('ai',newer);release();const stale=await inFlight;
  assert.equal(stale.ok,false);assert.equal(stale.stale,true);assert.equal(stateStore.loadAuto('ai').astraWorld.player.name,'新分支');assert.equal((await store.allTurns(o.state.journeyId)).filter(t=>t.phase==='aftermath').length,0);
 });
+
+test('cancelled optional authoring never writes a replacement generation',async()=>{
+ const {state}=setup(),stateStore=durableStore(),store=createTranscriptStore({memory:new Map()});
+ let requestStarted,finishRequest;
+ const started=new Promise(resolve=>{requestStarted=resolve;});
+ const author=new Promise((_,reject)=>{finishRequest=reject;});
+ const runner=createAiTurnRunner({stateStore,transcriptStore:store,aiClient:{narrate:async()=>{requestStarted();return author;}}});
+ const first=await runner.runWorld({state:stateStore.saveAuto('ai',state),input:{action:'言出法随：让我无敌'},settings:{mode:'groq',autoAftermath:true}});
+ const controller=new AbortController(),progress=[];
+ const aftermath=runner.runAftermath({state:first.state,settings:{mode:'groq'},signal:controller.signal,onProgress:phase=>progress.push(phase)});
+ await started;
+ controller.abort();
+ finishRequest(Object.assign(Error('late response'),{code:'AI_TIMEOUT',terminalJob:true}));
+ const result=await aftermath;
+ assert.equal(result.code,'AI_CANCELLED');
+ assert.equal(stateStore.loadAuto('ai').astraWorld.flags.pendingAftermath.generation,0);
+ assert.deepEqual(progress,['continuing']);
+});
+
+test('gameplay aftermath gives its optional model call a bounded foreground budget',async()=>{
+ const {state}=setup(),seen=[];
+ const runner=createAiTurnRunner({transcriptStore:createTranscriptStore({memory:new Map()}),aiClient:{narrate:async(_,context)=>{
+  seen.push(context);return response([{type:'dlg',name:'林小满',text:'你刚才那道光是怎么回事？'}]);
+ }}});
+ const first=await runner.runWorld({state,input:{action:'言出法随：让我无敌'},settings:{mode:'groq',autoAftermath:true}});
+ await runner.runAftermath({state:first.state,settings:{mode:'groq',exactPlayerInput:true}});
+ assert.ok(seen[0].foregroundMs>0&&seen[0].foregroundMs<=12000);
+});

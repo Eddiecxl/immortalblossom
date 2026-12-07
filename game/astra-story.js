@@ -6,9 +6,19 @@ function record(world,thread,state,sourceId,reason,notifyOwner=true){
  thread.state=state;thread.updatedAt=world.minute;thread.stateHistory.push({state,minute:world.minute,sourceId,reason});
  const summary=`「${thread.title}」${({pending:'尚待回应',planned:'仍在计划中',accepted:'已答应，但尚未实际完成',resolved:'已经达成',declined:'已明确拒绝',withdrawn:'已撤回',missed:'已错过约定时辰',cancelled:'因相关人或地点变化而终止'})[state]}。`;
  const id=`story:${sourceId}:${thread.id}:${state}`;
- world.history.push({id,type:'story_state',minute:world.minute,locationId:thread.locationId,actors:thread.participants,summary,playerWitnessed:thread.visibility!=='private',storyId:thread.id,sourceId});
- if(thread.visibility!=='private')recordCausalEvent(world,{id,actorId:['accepted','declined','withdrawn'].includes(state)?'player':thread.ownerId,action:'story_state',targetIds:[thread.id],locationId:thread.locationId,summary,sourceId,impacts:[]});
- const npc=world.characters[thread.ownerId];if(npc?.alive&&notifyOwner){npc.memories||=[];npc.memories.push({id,eventId:id,summary,source:'story-plan',storyId:thread.id,minute:world.minute});}
+ const playerReply=['accepted','declined','withdrawn'].includes(state);
+ const inScene=playerReply||['pending','planned'].includes(state);
+ const locationId=inScene?world.player.locationId:thread.locationId;
+ const witnessIds=inScene?(world.player.travel?[]:undefined):thread.participants.filter(actorId=>{
+  const actor=world.characters[actorId];return actor?.alive&&!actor.travel&&actor.locationId===locationId;
+ });
+ world.history.push({id,type:'story_state',minute:world.minute,locationId,actors:thread.participants,summary,playerWitnessed:thread.visibility!=='private',storyId:thread.id,sourceId});
+ if(thread.visibility!=='private')recordCausalEvent(world,{id,actorId:playerReply?'player':thread.ownerId,action:'story_state',targetIds:[thread.id],locationId,summary,sourceId,witnessIds,spreadReports:false,impacts:[]});
+ const npc=world.characters[thread.ownerId];
+ if(npc?.alive&&notifyOwner&&(!witnessIds||witnessIds.includes(npc.id))){
+  npc.memories||=[];npc.memories.push({id,eventId:id,summary,source:'story-plan',storyId:thread.id,minute:world.minute});
+  npc.memories=npc.memories.slice(-40);
+ }
 }
 export function proposeStory(world,spec,context={}){
  assertSafeData(spec);const sim=world.simulation||={};sim.storyThreads||={};
@@ -70,9 +80,9 @@ export function reconcileStories(world){
   }
   if(terminal.has(t.state))continue;const owner=worldEntity(world,t.ownerId),venue=world.locations[t.locationId];let state=null;
   if(['invitation','plan'].includes(t.kind)&&(!owner||owner.alive===false||!venue||venue.destroyed))state='cancelled';
+  else if(t.dueAt!=null&&world.minute>t.dueAt)state='missed';
   else if(t.kind==='invitation'&&t.state==='accepted'&&world.minute>=(t.startsAt??t.createdAt)&&!world.player.travel&&!owner.travel&&world.player.locationId===t.locationId&&owner.locationId===t.locationId&&(!t.condition||evaluateCondition(world,t.condition)))state='resolved';
   else if(t.kind!=='invitation'&&t.condition&&evaluateCondition(world,t.condition))state='resolved';
-  else if(t.dueAt!=null&&world.minute>t.dueAt)state='missed';
   if(state)record(world,t,state,'reconcile:'+world.minute,'实际世界条件变化');
  }
 }

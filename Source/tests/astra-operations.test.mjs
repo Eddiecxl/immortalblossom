@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createAstraWorld } from '../../game/astra-world.js';
+import { propagateCausality } from '../../game/astra-causality.js';
 import * as ops from '../../game/astra-operations.js';
 const context = { turnId: 'tx:test', mode: 'reality', input: { speech: '言出法随：改变世界', action: '' } };
 const plan = operations => ({ operations });
@@ -36,6 +37,24 @@ test('resource transfers update both inventories and cannot duplicate ownership'
   assert.throws(() => ops.applyWorldPlan(world, plan([{ type: 'resource.transfer', itemId: item.id,
     fromId: npc.id, toId: 'player' }]), context));
 });
+test('a remote transfer clears equipment, keeps item provenance and creates no false scene witnesses', () => {
+  const world = createAstraWorld('transfer-remote');
+  const [npc, observer] = Object.values(world.characters);
+  npc.locationId = Object.keys(world.locations).find(id => id !== world.player.locationId); npc.travel = null;
+  observer.locationId = world.player.locationId; observer.travel = null;
+  const item = world.items[world.player.inventory[0]];
+  world.player.equipment = { weapon: item.id };
+  const result = ops.applyWorldPlan(world, plan([{ type: 'resource.transfer', itemId: item.id,
+    fromId: 'player', toId: npc.id }]), { ...context, turnId: 'remote-owned-item' });
+  const itemFact = result.events.find(event => event.action === 'give');
+  assert.ok(itemFact.targetIds.includes(item.id));
+  assert.equal(itemFact.sourceId, 'remote-owned-item');
+  assert.equal(itemFact.locationId, npc.locationId);
+  assert.deepEqual(itemFact.witnessIds, []);
+  assert.equal(result.world.player.equipment.weapon, undefined);
+  assert.equal(world.player.equipment.weapon, item.id);
+  assert.equal(result.world.items[item.id].ownerId, npc.id);
+});
 test('speech threats cannot become mechanical kills; rule code and prototype writes are rejected', () => {
   const world = createAstraWorld('speech-control');
   const npc = Object.values(world.characters)[0];
@@ -64,6 +83,23 @@ test('generic conditions and rewards settle dynamic quests once with branch-safe
   ops.settleWorldRules(created, []);
   assert.equal(created.player.health, 40);
   assert.equal(world.quests[quest.id], undefined);
+});
+test('a generated quest payout records a real transition and a causal event known to its nearby giver', () => {
+  const world = createAstraWorld('generated-quest-payout-ledger');
+  const giver = Object.values(world.characters)[0];
+  giver.locationId = world.player.locationId; giver.travel = null;
+  const quest = { id: 'quest:generated:ledger', title: '写清账目', giverId: giver.id, targetLocationId: world.player.locationId,
+    condition: { op: 'gte', left: { entityId: 'player', field: 'wealth' }, right: 1000 },
+    reward: [{ type: 'stat.delta', target: 'player', field: 'wealth', magnitude: 12 }] };
+  const saved = ops.applyWorldPlan(world, plan([{ type: 'quest.create', quest }]), context).world;
+  saved.quests[quest.id].state = 'active'; saved.player.wealth = 1000;
+  ops.settleWorldRules(saved, []);propagateCausality(saved);ops.settleWorldRules(saved, []);
+  assert.equal(saved.player.wealth, 1012);
+  const completion = saved.quests[quest.id].stateHistory.find(entry => entry.from === 'active' && entry.to === 'completed');
+  assert.ok(completion);
+  const events = Object.values(saved.simulation.events).filter(event => event.action === 'quest_completed' && event.targetIds.includes(quest.id));
+  assert.equal(events.length, 1);
+  assert.ok(saved.characters[giver.id].memories.some(memory => memory.eventId === events[0].id));
 });
 test('declarative item effects obey current caps instead of a seed-specific special case', () => {
   for (const seed of ['limit1', 'limit2', 'limit3']) {

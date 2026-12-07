@@ -1,6 +1,9 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {createGameState} from '../../game/game-state.js';
 import {useAstraInventory,itemUsageOptions} from '../../game/astra-inventory.js';
+import {propagateCausality} from '../../game/astra-causality.js';
+import {settleWorldRules} from '../../game/astra-operations.js';
+import {normalizeAstraWorld} from '../../game/astra-world.js';
 const setup=(base='herb')=>{const w=createGameState('顾长生','ai',()=> 'inventory-truth').astraWorld;const id='item:test';w.items[id]={id,templateId:'item:'+base+':standard',name:'测试物品',ownerId:'player',quantity:2,durability:100,destroyed:false,creationHistory:[{source:'test'}],transferHistory:[]};w.player.inventory.push(id);return {w,id,item:w.items[id]};};
 test('standard medicine changes Astra health, consumes one real quantity and leaves source untouched',()=>{
  const {w,id}=setup();w.player.health=40;const r=useAstraInventory(w,{itemId:id,action:'use'},{turnId:'heal'});
@@ -31,4 +34,18 @@ test('healing reconciles the remaining injury grade, spirit medicine restores re
  const wound=setup();wound.w.player.health=15;wound.w.player.physicalCondition='critically_injured';const healed=useAstraInventory(wound.w,{itemId:wound.id,action:'use'});assert.equal(healed.world.player.physicalCondition,'injured');
  const qi=setup('qi-pill');qi.w.player.spirit=0;qi.w.player.maxSpirit=30;const restored=useAstraInventory(qi.w,{itemId:qi.id,action:'use'});assert.ok(restored.world.player.spirit>0);assert.equal(restored.world.player.health,100);
  const cap=setup();cap.w.player.cultivation.realm='tribulation';cap.item.generated=true;cap.item.effects=[{type:'cultivation.advance_major_realm',target:'player',magnitude:1}];const used=useAstraInventory(cap.w,{itemId:cap.id,action:'use'});assert.equal(used.event.applied,false);assert.doesNotMatch(used.summary,/效果已经落在身上/u);
+});
+test('a real medicine consumption triggers rules once and leaves witnesses a durable item memory',()=>{
+ const {w,id}=setup();w.player.health=40;w.player.wealth=20;
+ const [near,away]=Object.values(w.characters);near.locationId=w.player.locationId;near.travel=null;
+ away.locationId=Object.keys(w.locations).find(locationId=>locationId!==w.player.locationId);away.travel=null;
+ w.simulation||={};w.simulation.rules={'rule:used-test':{id:'rule:used-test',version:1,trigger:'item_consumed',
+  condition:{op:'eq',left:{entityId:id,field:'quantity'},right:1},effects:[{type:'stat.delta',target:'player',field:'wealth',magnitude:7}]}};
+ const used=useAstraInventory(w,{itemId:id,action:'use'},{turnId:'recorded-dose'});
+ const loaded=normalizeAstraWorld(JSON.parse(JSON.stringify(used.world)));
+ settleWorldRules(loaded,[]);propagateCausality(loaded);settleWorldRules(loaded,[]);
+ const event=Object.values(loaded.simulation.events).find(entry=>entry.action==='item_consumed'&&entry.targetIds.includes(id));
+ assert.ok(event);assert.equal(event.sourceId,'recorded-dose');assert.equal(loaded.player.wealth,27);
+ assert.ok(loaded.characters[near.id].memories.some(memory=>memory.eventId===event.id&&memory.summary.includes('测试物品')));
+ assert.equal(loaded.characters[away.id].memories.some(memory=>memory.eventId===event.id),false);
 });

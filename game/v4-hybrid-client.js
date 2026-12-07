@@ -66,6 +66,16 @@ function isRetryableStatus(status) {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
+async function waitForNativeResponse(task, signal) {
+  let onAbort;
+  const interrupted = new Promise((_,reject) => {
+    onAbort=()=>reject(cancellationError(signal));
+    signal.addEventListener('abort',onAbort,{once:true});
+  });
+  try { return await Promise.race([task,interrupted]); }
+  finally { signal.removeEventListener('abort',onAbort); }
+}
+
 async function jsonFetch(fetchImpl, path, options = {}) {
   const timeout=AbortSignal.timeout(path==='/api/ai/generate'?180000:path.endsWith('/generate')?90000:15000);
   const signal=options.signal?AbortSignal.any([options.signal,timeout]):timeout;
@@ -73,7 +83,8 @@ async function jsonFetch(fetchImpl, path, options = {}) {
   let response;
   try {
   if(globalThis.lxNative&&typeof globalThis.nativeAction==='function'&&path.startsWith('/api/ai/cloud/')){
-    const result=await globalThis.nativeAction('cloud-request',{path,body:options.body||null});response=new Response(result.body,{status:result.status,headers:{'Content-Type':'application/json'}});
+    const result=await waitForNativeResponse(globalThis.nativeAction('cloud-request',{path,body:options.body||null}),signal);
+    response=new Response(result.body,{status:result.status,headers:{'Content-Type':'application/json'}});
   }else response = await fetchImpl(path, {
     cache: 'no-store',
     ...options,
@@ -107,12 +118,13 @@ export function createV31HybridClient({
     try{return Math.max(0,Number(JSON.parse(storage?.getItem('luoxian_beta3_settings')||'{}').requestInterval)||0)*1000;}catch{return 0;}
   },report:ms=>globalThis.dispatchEvent?.(new CustomEvent('lx:cooldown',{detail:{ms}}))});
 
-  async function status(force = false) {
+  async function status(force = false, signal) {
     if (!force && statusCache.value && clock() - statusCache.at < 5000) return statusCache.value;
     const [cloud, local] = await Promise.all([
-      jsonFetch(fetchImpl, '/api/ai/cloud/status').catch(() => ({ configured: {}, providers: [] })),
-      jsonFetch(fetchImpl, '/api/ai/status').catch(() => ({ ready: false, runtimeInstalled: false, modelInstalled: false, state: 'unavailable' }))
+      jsonFetch(fetchImpl, '/api/ai/cloud/status',{signal}).catch(() => ({ configured: {}, providers: [] })),
+      jsonFetch(fetchImpl, '/api/ai/status',{signal}).catch(() => ({ ready: false, runtimeInstalled: false, modelInstalled: false, state: 'unavailable' }))
     ]);
+    if (signal?.aborted) throw cancellationError(signal);
     statusCache = { at: clock(), value: { cloud, local } };
     return statusCache.value;
   }
@@ -162,7 +174,7 @@ export function createV31HybridClient({
       ...settingsInput,
       models: { ...persisted.models, ...(settingsInput.models || {}) }
     };
-    const availability = await status();
+    const availability = await status(false,context.signal);
     const journeyId = context.journeyId || settings.journeyId || 'default';
     const candidates = candidateOrder(settings, availability, journeyId);
     if (!candidates.length) throw new Error('没有可用的叙事 AI；世界引擎会保留本回合。');
@@ -178,14 +190,17 @@ export function createV31HybridClient({
         : context.requestType === 'system' ? 440
           : context.requestType === 'repair' ? 1200
             : context.importance === 'important' ? 1300 : 1050;
-      const maxTokens = Math.min(1500, Math.max(64,
-        Number.isFinite(explicitMaxTokens) && explicitMaxTokens > 0 ? explicitMaxTokens : providerDefaultTokens));
+      const outputLimit = context.realityPlan === true ? 4096 : 1500;
+      const maxTokens = Math.min(outputLimit, Math.max(64,
+        Number.isFinite(explicitMaxTokens) && explicitMaxTokens > 0 ? Math.trunc(explicitMaxTokens) : providerDefaultTokens));
       const model = clean(settings.models?.[provider] ?? V31_PROVIDER_DEFAULTS[provider]?.model, 180);
       if(provider!=='local'&&!model)throw Object.assign(new Error('请在 AI 设置中填写当前服务商的模型名称。'),{code:'AI_MODEL_UNAVAILABLE'});
       if(provider!=='local'&&availability.cloud?.configured?.[provider]===false)throw Object.assign(new Error('请先为当前服务商保存 API Key。'),{code:'AI_NOT_CONFIGURED'});
       // Fixed modes retry the SAME provider once. This prevents voice/style jumping
       // between Groq/Local/other clouds during an ordinary play session.
-      const sameProviderAttempts = provider==='local'?2:6;
+      const sameProviderAttempts = context.foregroundMs ? 1 : provider==='local'?2:6;
+      const outboxKey=provider!=='local'&&context.transactionId?'luoxian_cloud_request:'+context.transactionId:null;
+      const readOutbox=()=>{try{return outboxKey&&JSON.parse(storage?.getItem(outboxKey)||'null');}catch{return null;}};
       for (let attempt = 0; attempt < sameProviderAttempts; attempt += 1) {
         try {
           let data;
@@ -200,8 +215,7 @@ export function createV31HybridClient({
               body: JSON.stringify({ task: localTask, messages, maxTokens, temperature })
             });
           } else {
-            const outboxKey=context.transactionId?'luoxian_cloud_request:'+context.transactionId:null;
-            let saved;try{saved=outboxKey&&JSON.parse(storage?.getItem(outboxKey)||'null');}catch{}
+            let saved=readOutbox();
             const payload=saved?.payload||{
               provider, model, ...(provider === 'custom' ? { baseUrl: settings.customBaseUrl } : {}),
               messages, maxTokens, temperature,transactionId:context.transactionId
@@ -225,6 +239,10 @@ export function createV31HybridClient({
           return data.text;
         } catch (error) {
           lastError = error;
+          const queuedJob = error?.code==='AI_TIMEOUT' && !error.terminalJob && readOutbox()?.job;
+          if (queuedJob) throw Object.assign(Error('云端已接收此回合，仍在等待结果。'),{
+            code:'AI_QUEUE_PENDING',status:202,jobId:queuedJob.jobId
+          });
           if (error?.name === 'AbortError') throw error;
           if(error?.terminalJob)throw error;
           const retryable = provider === 'local' || isRetryableStatus(Number(error?.status || 0));
@@ -270,11 +288,14 @@ export function createV31HybridClient({
   }
 
   return {
-    narrate: (settings, context = {}) => gate.run(() => narrateOnce(settings, {...context,
-      signal: context.signal ? AbortSignal.any([context.signal,AbortSignal.timeout(settings?.mode==='local'?180000:20*60*1000)]) : AbortSignal.timeout(settings?.mode==='local'?180000:20*60*1000)
-    }), context.signal,settings?.forceCloudAssist ? settings.preferred || 'groq'
-      : settings?.mode==='auto-stable'?settings.preferred||'groq'
-      : settings?.mode==='hybrid-assist'?'local':settings?.mode||loadV31AiSettings(storage).mode),
+    narrate: (settings, context = {}) => {
+      const providerKey=settings?.forceCloudAssist||settings?.mode==='auto-stable' ? settings.preferred||'groq'
+        : settings?.mode==='hybrid-assist'?'local':settings?.mode||loadV31AiSettings(storage).mode;
+      const timeout = AbortSignal.timeout(context.foregroundMs || (settings?.mode==='local'?180000:20*60*1000));
+      const signal = context.signal ? AbortSignal.any([context.signal,timeout]) : timeout;
+      return gate.run(() => narrateOnce(settings,{...context,signal}), signal, providerKey,
+        context.foregroundMs ? {maxWaitMs:250} : undefined);
+    },
     status,
     pin,
     loadSticky,

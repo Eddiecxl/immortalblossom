@@ -2,6 +2,8 @@
 import { realmRules, effectiveRealmCap, realmLabel } from './astra-rules.js';
 import { sceneAffordances } from './astra-affordances.js';
 import {storyView} from './astra-story.js';
+import { OPEN_LAW_AUTHOR_RULE, recallOpenRealityLaws } from './astra-open-law.js';
+import { characterVoiceCue } from './astra-narrative-style.js';
 const list = value => Array.isArray(value) ? value : value && typeof value === 'object' ? Object.values(value) : [];
 const text = (value, max = 160) => String(value ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max);
 const idOf = value => typeof value === 'string' ? value : value?.id ?? value?.locationId ?? '';
@@ -24,20 +26,26 @@ const compact = (value, fields, limits = {}) => Object.fromEntries(fields
 
 // Keep the newest facts, then add older facts that overlap the player's
 // question. This uses local state only and does not spend a model request.
-function recall(items, query, limit, describe) {
+function recall(items, query, limit, describe, preferMatching = false) {
   const rows = list(items);
   const recentStart = Math.max(0, rows.length - Math.ceil(limit / 2));
   const recent = rows.slice(recentStart);
   const phrases = [...String(query).matchAll(/[\p{Script=Han}]{2,}/gu)].map(match => match[0]);
   const grams = [...new Set(phrases.flatMap(phrase => Array.from({ length: phrase.length - 1 }, (_, i) => phrase.slice(i, i + 2))))];
   if (!grams.length) return rows.slice(-limit);
-  const older = rows.slice(0, recentStart).map((entry, index) => {
+  const affinity = entry => {
     const value = String(describe(entry) || '');
-    return { entry, index, score: grams.filter(gram => value.includes(gram)).length };
-  }).filter(hit => hit.score > 0)
+    if (entry?.source === 'player-speech' && value.includes(query.slice(0,120))) return 0;
+    return grams.filter(gram => value.includes(gram)).length;
+  };
+  const older = rows.slice(0, recentStart).map((entry, index) => ({ entry, index, score: affinity(entry) })).filter(hit => hit.score > 0)
     .sort((a, b) => b.score - a.score || b.index - a.index)
     .slice(0, limit - recent.length).map(hit => hit.entry);
-  return [...recent, ...older];
+  const selected = [...recent, ...older];
+  if (!preferMatching) return selected;
+  const best = selected.map((entry, index) => ({ index, score: affinity(entry) })).sort((a, b) => b.score - a.score || a.index - b.index)[0];
+  if (best?.score && best.index > 0) selected.unshift(...selected.splice(best.index, 1));
+  return selected;
 }
 
 const RULES = [
@@ -67,6 +75,9 @@ export function compileAstraContext(state, input, recentTurns = [], options = {}
   const query = text(input, 3200);
   const refScore=(entry,extra=[])=>[entry?.id,entry?.name,entry?.title,...extra]
     .filter(label=>typeof label==='string'&&label.length>=2&&query.includes(label)).reduce((sum,label)=>sum+label.length,0);
+  const worldItems = list(world.items);
+  const itemRefScore = item => refScore(item, [String(item.name || '').split('·')[0]]);
+  const namedItems = new Set(worldItems.filter(item => itemRefScore(item) > 0).map(item => item.id));
   const recalling = /之前|刚才|记得|说过|答应|承诺|约定|上次|当时|过去/u.test(query);
   const locations = list(world.locations);
   const currentId = idOf(locationOf(player) || world.currentLocationId || state?.story?.location);
@@ -91,9 +102,11 @@ export function compileAstraContext(state, input, recentTurns = [], options = {}
   const departing=options.conversation?.presentAtStart&&!player.travel?list(world.characters).filter(npc=>active(npc)
     &&npc.id===options.conversation.targetId&&npc.travel?.from===locationId):[];
   const npcIds = [...npcs,...departing].map(idOf);
+  const openLaws = recallOpenRealityLaws(world, query, { locationId: player.travel ? null : locationId, npcIds });
   const describeNpc = npc => ({
     ...compact(npc, ['id', 'name', 'gender', 'personality', 'fears', 'role', 'occupation', 'cultivation', 'wealth', 'inventory', 'physicalCondition', 'factionId', 'homeId', 'alive', 'status', 'locationId', 'goal', 'goals', 'currentGoals', 'currentPlan', 'knownFactIds', 'knowledge', 'relationships'], { goal: 120 }),
-    memories: recall((npc.memories||[]).filter(row=>!row?.storyId||world.simulation?.storyThreads?.[row.storyId]?.visibility!=='private'), query, recalling ? 12 : 4, x => typeof x === 'string' ? x : x?.summary ?? x?.text)
+    voiceCue: characterVoiceCue(npc),
+    memories: recall((npc.memories||[]).filter(row=>!row?.storyId||world.simulation?.storyThreads?.[row.storyId]?.visibility!=='private'), query, recalling ? 12 : 4, x => typeof x === 'string' ? x : x?.summary ?? x?.text, true)
       .map(x => {
         if (typeof x === 'string') return text(x, 140);
         const belief = Object.values(world.simulation?.beliefs || {}).find(row => row.holderId === npc.id && row.eventId === x.eventId);
@@ -114,8 +127,10 @@ export function compileAstraContext(state, input, recentTurns = [], options = {}
     .sort((a, b) => Number(a.dueAt ?? a.minute) - Number(b.dueAt ?? b.minute)).slice(0, 8)
     .map(event => compact(event, ['id', 'type', 'dueAt', 'locationId', 'summary', 'payload'], { summary: 120 }));
   const history = recall(list(world.history).filter(entry => (entry?.playerWitnessed || entry?.public || entry?.visibleToPlayer)
-    && relevant(entry, locationId, query, npcIds) && entry?.type !== 'player_speech'), query, 8, entry => entry?.summary)
-    .map(entry => compact(entry, ['id', 'timestamp', 'type', 'actors', 'locationId', 'summary', 'worldImpact'], { summary: 160, worldImpact: 100 }));
+    && (namedItems.has(entry.itemId) || relevant(entry, locationId, query, npcIds))
+    && !['player_speech', 'open_reality_law'].includes(entry?.type)), query, 8,
+  entry => [entry?.summary, world.items?.[entry.itemId]?.name].filter(Boolean).join(' '))
+    .map(entry => compact(entry, ['id', 'timestamp', 'minute', 'type', 'actors', 'itemId', 'locationId', 'summary', 'worldImpact'], { summary: 160, worldImpact: 100 }));
   const rumors = list(world.rumors).filter(entry => knownBy(entry).some(id => npcIds.includes(id)) && relevant(entry, locationId, query, npcIds))
     .slice(-6).map(entry => compact(entry, ['id', 'text', 'summary', 'truthConfidence', 'sourceCredibility'], { text: 140, summary: 140 }));
   const memories = recall(list(world.memories ?? state?.memory?.episodes).filter(entry => relevant(entry, locationId, query, npcIds)),
@@ -141,12 +156,15 @@ export function compileAstraContext(state, input, recentTurns = [], options = {}
     location: compact(current, ['id', 'name', 'status', 'destroyed', 'closed', 'regionId', 'population', 'risk', 'description'], { description: 140 }),
     nearbyLocations, nearbyEdges,
     player: compact(player, ['id', 'name', 'gender', 'locationId', 'travel', 'cultivation', 'realm', 'health', 'maxHealth', 'wealth', 'safety', 'hp', 'qi', 'spirit', 'skills', 'inventory','invincible'], {}),
-    items: list(world.items).filter(item => !item.destroyed && (item.ownerId === 'player' || npcIds.includes(item.ownerId)))
-      .sort((a,b)=>refScore(b,[String(b.name||'').split('·')[0]])-refScore(a,[String(a.name||'').split('·')[0]])).slice(0, 16)
-      .map(item => ({...compact(item, ['id', 'name', 'quantity', 'ownerId', 'effects', 'description']),
-        ownershipFact:`${item.name}现在归${item.ownerId==='player'?player.name:world.characters?.[item.ownerId]?.name||item.ownerId}。`,
-        lastTransfer:item.transferHistory?.length?compact(item.transferHistory.at(-1),['from','to','minute']):null})),
+    items: worldItems.filter(item => !item.destroyed && (item.quantity ?? 1) > 0 && (item.ownerId === 'player'
+      || npcIds.includes(item.ownerId) || (!player.travel && item.ownerId == null && item.locationId === locationId)))
+      .sort((a,b) => itemRefScore(b) - itemRefScore(a)).slice(0, 16)
+      .map(item => ({...compact(item, ['id', 'name', 'quantity', 'effects', 'description', 'locationId']), ownerId: item.ownerId ?? null,
+        ownershipFact:item.ownerId == null ? `${item.name}就在此处，当前无人持有。`
+          : `${item.name}现在归${item.ownerId==='player'?player.name:world.characters?.[item.ownerId]?.name||item.ownerId}。`,
+        lastTransfer:item.transferHistory?.length?compact(item.transferHistory.at(-1),['from','to','minute','kind','quantity','source']):null})),
     simulationFacts: {
+      ...(openLaws.length ? { openLaws, openLawRule: OPEN_LAW_AUTHOR_RULE } : {}),
       relations: list(world.simulation?.relations).filter(row => row.active !== false && [row.fromId, row.toId].some(id => npcIds.includes(id) || id === 'player')).slice(-8),
       beliefs: list(world.simulation?.beliefs).filter(row => npcIds.includes(row.holderId)).slice(-8)
         .map(row => compact(row, ['holderId', 'eventId', 'mode', 'confidence', 'appraisal', 'meaning', 'summary'])),

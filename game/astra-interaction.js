@@ -97,7 +97,28 @@ export function validateAstraConversation(blocks, plan, recentTurns = []) {
   return { ok: errors.length === 0, errors };
 }
 
-export function fallbackAstraConversation(world, plan) {
+function openReply(npc, speech, offer) {
+  const currentPlan = npc.currentPlan;
+  const towardPlayer = currentPlan?.targetId === 'player' && !['cancelled', 'expired', 'fulfilled'].includes(currentPlan.state);
+  const relationship = Number(npc.relationships?.player || 0);
+  const receptive = relationship >= 30 || towardPlayer && currentPlan.type === 'support';
+  const guarded = relationship <= -30 || towardPlayer && currentPlan.type === 'avoid'
+    || !receptive && ['wary', 'reserved', 'cautious', 'proud'].includes(npc.personality);
+  const explaining = /(?:来意|经过).{0,10}(?:解释|说明|讲清|说清)|(?:解释|说明|讲清|说清).{0,10}(?:来意|经过)/u.test(speech)
+    && !/不用解释|不想解释|不打算解释|已经解释|解释过|别再问/u.test(speech);
+  if (explaining) {
+    if (guarded) return '先说清你的来意。等我听完，再作决定。';
+    if (receptive || ['kind', 'patient', 'generous'].includes(npc.personality)) return '我愿意听。你从最要紧的地方说起，余下的慢慢说。';
+    if (npc.personality === 'mischievous') return '说吧。我可不替你猜，来意得你自己讲。';
+  }
+  if (offer) {
+    if (guarded) return '你先说准备怎么帮。等我弄清这事，再答复你。';
+    if (receptive) return '多谢你肯开口。你想帮哪件事？说具体些，我们一起商量。';
+  }
+  return '';
+}
+
+export function fallbackAstraConversation(world, plan, { personalized = false } = {}) {
   const npc = world.characters?.[plan?.targetId];
   if (world.player.travel || !npc?.alive || npc.locationId !== world.player.locationId || npc.travel) return null;
   const speech = plan.speech || '';
@@ -128,11 +149,12 @@ export function fallbackAstraConversation(world, plan) {
   const heard=(npc.memories||[]).filter(row=>row.source==='player-speech'&&row.summary&&row.summary!==`玩家说过：“${speech.slice(0,120)}”`).slice(-5);
   const memoryAnswer=askingMemory&&heard.length?`我听你说过：${heard.map(row=>row.summary.replace(/^玩家说过：/u,'')).join('；')}。这些话我记得。`:'';
   const orientation = `这里是${view.locationName}。我是${npc.name}，${view.role}。${quest ? `${quest.summary}，可以先听听具体要求。` : '你是刚到这里吗？想找人还是问路？'}`;
+  const reaction = personalized ? openReply(npc, speech, offer) : '';
   const answer = itemAnswer || memoryAnswer || (identity || isOrientationSpeech(speech) ? orientation
     : offer && quest ? `多谢。${quest.summary}，你愿意先听我说明吗？`
       : known ? `${known}。我知道的就这些；你还想问哪一处？`
-        : offer ? `多谢。咱们还在${view.locationName}，眼下还没说定要做什么。你指的是刚才哪件事？`
+        : reaction || (offer ? `多谢。咱们还在${view.locationName}，眼下还没说定要做什么。你指的是刚才哪件事？`
           : question ? '这件事我眼下不清楚；你能说得具体些吗？'
-            : '我记下你说的话了。眼下还有什么要紧的事？');
+            : '我记下你说的话了。眼下还有什么要紧的事？'));
   return { targetId: npc.id, blocks: [{ type: 'dlg', name: npc.name, text: answer }] };
 }

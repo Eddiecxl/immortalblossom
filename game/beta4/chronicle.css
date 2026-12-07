@@ -26,3 +26,39 @@
 @keyframes inkBreath{50%{opacity:.25}}
 @media(max-width:1100px){.chronicle-toolbar{gap:8px;padding-inline:12px}.chronicle-toolbar>span{font-size:11px}.reading-toolbar{gap:4px}.reading-toolbar #readingStatus{max-width:145px}.reading-toolbar button{font-size:11px;padding-inline:6px}}
 @media(prefers-reduced-motion:reduce){.story-scroll .is-revealing p:after{animation:none}.story-scroll .dialogue-line,.story-scroll .story-block{animation:none}}
+
+.story-scroll .is-player p{
+  white-space:break-spaces;
+  overflow-wrap:anywhere;
+  font-size:calc(17px * var(--reading-scale));
+}
+.story-scroll .is-player.input-action{border-left-color:#88bcb6;background:linear-gradient(110deg,#28424799,#152b36)}
+.story-scroll .is-player.input-reality{border-left-color:#d8b979;background:linear-gradient(110deg,#51412b99,#152b36)}
+.story-scroll .is-player b small{margin-left:10px;color:#d7c69f;letter-spacing:normal}
+.composer .system-line{display:block;min-height:1.4em;margin:7px 0 0;color:#c1d3d4;font-size:calc(12px * var(--reading-scale));line-height:1.45;overflow-wrap:anywhere}
+.composer textarea:focus-visible,.system-feed:focus-visible,.system-chat-response:focus-visible,.law-input-frame:focus-within{outline:1px solid #d5bc7c;outline-offset:2px}
+.system-feed,.system-chat-response{overscroll-behavior:contain;overflow-anchor:none;overflow-wrap:anywhere}
+.system-actions:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:5px 0;flex-shrink:0}
+.system-actions button{position:static;min-height:30px;padding:5px 9px;border:1px solid #91c8b75e;border-radius:4px;background:#163745;color:#d5eee4;letter-spacing:normal}
+.law-card,.system-chat-card{max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain}
+.law-input-frame textarea{text-align:start;font-family:'Microsoft YaHei UI',sans-serif;min-height:120px;max-height:46dvh}
+
+@media(max-width:620px){
+  .chronicle-toolbar{padding-inline:8px}
+  .reading-toolbar #readingStatus{max-width:90px}
+  .story-scroll{padding:10px 13px}
+  .story-scroll .dialogue-line{margin-block:10px 14px;padding:10px 12px}
+  .composer{margin:0 7px 7px!important;padding:8px 10px}
+  .composer-footer{justify-content:flex-end}
+  .composer-actions{display:grid;grid-template-columns:auto minmax(92px,1fr) minmax(76px,.8fr);gap:5px;width:100%}
+  .composer-actions .law-invoke-button,.composer-actions #sendButton{min-width:0;padding-inline:7px}
+  .composer-actions #systemChatButton{min-height:42px;padding-inline:8px}
+  .system-chat-card{width:calc(100vw - 18px);padding:14px}
+  .system-chat-response{padding:8px;min-height:100px}
+  .law-card{padding:14px}
+  .law-card>header{padding:5px 34px 12px}
+  .law-card>header h2{font-size:28px}
+  .law-emblem,.law-input-rune,.law-input-frame:before,.law-input-frame:after{display:none}
+  .law-input-frame{padding:10px;margin:12px 0}
+  .law-card>footer button{min-width:0;min-height:42px;padding:8px 12px}
+}

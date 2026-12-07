@@ -61,6 +61,20 @@ test('context includes only secrets and rumors known by an eligible local speake
   assert.equal(JSON.stringify(packet).includes('宗主藏有天命玉玺'), false);
 });
 
+test('ground item facts follow current location and explicitly recalled item history follows its stable ID', () => {
+  const w = world();
+  w.items.ground = { id: 'ground', name: '碎玉', ownerId: null, quantity: 1, locationId: 'market' };
+  w.items.remote = { id: 'remote-item', name: '远方青玉', ownerId: null, quantity: 1, locationId: 'remote' };
+  w.history.push({ id: 'sword-acquisition', itemId: 'sword', type: 'item_acquired', playerWitnessed: true,
+    locationId: 'remote', minute: 12, summary: '这件东西曾经被我收好。' });
+  const packet = compileAstraContext(w, '这把青锋剑是怎么来的？碎玉掉在哪儿了？');
+  assert.ok(packet.items.some(item => item.id === 'ground' && item.locationId === 'market' && item.ownerId === null));
+  assert.equal(packet.items.some(item => item.id === 'remote-item'), false);
+  assert.ok(packet.history.some(entry => entry.itemId === 'sword' && entry.id === 'sword-acquisition' && entry.minute === 12));
+  w.player.travel = { from: 'market', to: 'gate' };
+  assert.equal(compileAstraContext(w, '看看碎玉').items.some(item => item.id === 'ground'), false);
+});
+
 test('present NPC context retains identity and occupation across different world roles', () => {
   const w = world();
   w.characters.lin.role = 'independent guard';

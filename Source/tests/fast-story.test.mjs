@@ -3,6 +3,7 @@ import {dialogueFrame} from '../../game/astra-dialogue.js';import {proposeStory,
 import {applyWorldPlan} from '../../game/astra-operations.js';import {migrateGameState} from '../../game/game-state.js';import {createAiTurnRunner} from '../../game/ai-turn.js';
 import {advanceAstraWorld} from '../../game/astra-scheduler.js';
 import {conditionCanStillBecomeTrue} from '../../game/astra-expression.js';
+import {propagateCausality} from '../../game/astra-causality.js';
 const setup=()=>createAstraOpening(createMainStoryState('顾长生',()=> 'fast-story')).state;
 test('short dialogue projects a smaller factual view and preserves consent, ownership and current input',()=>{
  const s=setup(),p=compileAstraContext(s,'小满，你为什么帮我？',[]);p.playerTurn={speech:'小满，你为什么帮我？',action:''};p.conversation={targetId:'npc:lin-xiaoman'};
@@ -72,4 +73,24 @@ test('free-form social meaning is data, not a keyword enum or punctuation restri
 test('a clue is not erased just because its source dies, while real invitation timing still matters',()=>{
  const w=setup().astraWorld,t={...invitation(w),id:'story:clue',kind:'clue'};proposeStory(w,t,{turnId:'clue'});w.characters[t.ownerId].alive=false;reconcileStories(w);assert.equal(w.simulation.storyThreads[t.id].state,'planned');
  const another=setup().astraWorld,future={...invitation(another),startsAt:another.minute+10};proposeStory(another,future,{turnId:'future'});respondStory(another,{id:future.id,response:'accept',evidence:'我会参加'},{turnId:'yes',input:{speech:'我会参加'}});reconcileStories(another);assert.equal(another.simulation.storyThreads[future.id].state,'accepted');another.minute+=10;reconcileStories(another);assert.equal(another.simulation.storyThreads[future.id].state,'resolved');
+});
+test('a remote venue neither witnesses the invitation nor instantly hears a later player decision',()=>{
+ const w=setup().astraWorld,venue=Object.keys(w.locations).find(id=>id!==w.player.locationId);
+ const t={...invitation(w),locationId:venue};const owner=w.characters[t.ownerId];
+ const [near,away]=Object.values(w.characters).filter(n=>n.id!==owner.id).slice(0,2);
+ near.locationId=w.player.locationId;near.travel=null;away.locationId=venue;away.travel=null;
+ proposeStory(w,t,{turnId:'real-offer-location'});propagateCausality(w);
+ const offerEvent=Object.values(w.simulation.events).find(e=>e.sourceId==='real-offer-location');
+ assert.equal(offerEvent.locationId,w.player.locationId);
+ assert.equal(owner.memories.filter(m=>m.eventId===offerEvent.id).length,1);
+ assert.equal(away.memories.some(m=>m.eventId===offerEvent.id),false);
+ owner.locationId=venue;
+ respondStory(w,{id:t.id,response:'accept',evidence:'我会参加'},{turnId:'remote-reply',input:{speech:'我会参加'}});
+ propagateCausality(w);
+ const reply=Object.values(w.simulation.events).find(e=>e.sourceId==='remote-reply');
+ assert.equal(w.simulation.storyThreads[t.id].state,'accepted');
+ assert.ok(near.memories.some(m=>m.eventId===reply.id));
+ assert.equal(owner.memories.some(m=>m.eventId===reply.id),false);
+ assert.equal(away.memories.some(m=>m.eventId===reply.id),false);
+ assert.equal(w.simulation.pendingReports.some(r=>r.eventId===reply.id),false);
 });

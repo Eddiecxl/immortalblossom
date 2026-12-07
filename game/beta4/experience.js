@@ -39,7 +39,6 @@ export function createExperience({aiClient,onAiSettings,onTitle,onExport,onImpor
   <section data-settings-page="access" hidden><h3>舒适阅读</h3>${slider('scale','界面字号 · %',100,140)}${check('motion','动态效果','关闭后减少位移、粒子和闪光。也尊重系统减少动态设置。')}<dl class="key-guide"><dt>Enter</dt><dd>提交对白</dd><dt>Shift + Enter</dt><dd>输入换行</dd><dt>Esc</dt><dd>关闭弹窗 / 打开设置</dd><dt>F11</dt><dd>切换全屏</dd></dl></section>
   </div></div><footer><span id="settingsSaved">设置会自动保存在本机</span><button id="resetSettings">恢复默认</button><button data-close="settingsLayer" class="gold-button">完成</button></footer>
  </section></div>
- <div id="keyGate" class="b3-layer" hidden><section class="b3-dialog compact-dialog" role="dialog" aria-modal="true" aria-labelledby="keyGateTitle"><div class="dialog-emblem">灵</div><small>AI CONNECTION REQUIRED</small><h2 id="keyGateTitle">此世尚未接续</h2><p>请确认所选本地模型已就绪，或为云端模式配置 API Key。</p><p id="keyGateReason"></p><footer><button data-close="keyGate">返回</button><button id="gateSettings" class="gold-button">前往设置</button></footer></section></div>
  <div id="eventLayer" class="b3-layer event-layer" hidden><section class="event-card" role="dialog" aria-modal="true" aria-labelledby="eventTitle"><div class="event-orbit"></div><div id="eventRune" class="event-rune">境</div><small id="eventKicker">FATE UNFOLDS</small><h2 id="eventTitle"></h2><p id="eventText"></p><button id="eventContinue" class="gold-button">继续此世</button></section></div>
  <div id="newConfirm" class="b3-layer" hidden><section class="b3-dialog compact-dialog" role="dialog" aria-modal="true" aria-labelledby="newConfirmTitle"><small>A NEW CHAPTER</small><h2 id="newConfirmTitle">另启一世</h2><p>新的旅程将替换当前自动存档。旧旅程的对白记录仍会保留；建议先在命簿中导出存档备份。</p><footer><button data-close="newConfirm">返回</button><button id="confirmNew" class="gold-button">确认启程</button></footer></section></div>
  `;document.body.append(root);const now=document.createElement('div');now.className='now-playing';now.innerHTML='<span aria-hidden="true">♫</span><span id="coverTrack">山海乐章 · 点击开启声音</span><button id="coverNext" aria-label="播放下一首" title="下一首">↠</button>';document.body.append(now);
@@ -59,7 +58,7 @@ export function createExperience({aiClient,onAiSettings,onTitle,onExport,onImpor
  function tab(name){root.querySelectorAll('[data-settings-page]').forEach(p=>p.hidden=p.dataset.settingsPage!==name);root.querySelectorAll('[data-setting-tab]').forEach(b=>b.classList.toggle('selected',b.dataset.settingTab===name));}
  root.querySelectorAll('[data-setting-tab]').forEach(b=>b.onclick=()=>tab(b.dataset.settingTab));
  async function openSettings(name='sound'){sync();tab(name);open('settingsLayer');syncAudio();trackUpdate(audio.getNowPlaying?.());if(window.lxNative)window.nativeAction('window-status').then(displayResult).catch(()=>{});const s=aiClient.loadSettings();el('b3Provider').textContent=`${s.mode} · ${s.models?.[s.mode]||'尚未选择模型'}`;el('b3KeyState').textContent='正在检查凭据…';const st=await aiClient.status(true);el('b3KeyState').textContent=st.cloud?.configured?.[s.mode]?'API Key 已保存；可在配置中测试连接。':'尚未设置有效的云端 API Key。';}
- el('configureAi').onclick=()=>{close('settingsLayer');onAiSettings();};el('gateSettings').onclick=()=>{close('keyGate');openSettings('ai');};el('testSound').onclick=async()=>{audio.setEnabled(true);await audio.unlock();audio.sfx('realm');syncAudio();};
+ el('configureAi').onclick=()=>{close('settingsLayer');onAiSettings();};el('testSound').onclick=async()=>{audio.setEnabled(true);await audio.unlock();audio.sfx('realm');syncAudio();};
  let lastMusicVolume=Number(settings.music)||60;
  function syncAudio(){const on=audio.isEnabled();el('musicPlayback').textContent=on&&settings.music>0?'暂停音乐':'播放音乐';if(!settings.music)el('coverTrack').textContent='背景音乐已关闭';const b=el('audioButton');if(b){b.classList.toggle('muted',!on);b.querySelector('span').textContent=on?'音':'静';}}
  function trackUpdate(t){if(!t)return;el('currentTrack').textContent=t.title;el('trackInfo').textContent=`${['game','danger'].includes(t.scene)?'旅程循环':'开场与封面'} · ${t.index} / ${t.total} · 顺序播放`;el('coverTrack').textContent=t.title;syncAudio();}
@@ -73,7 +72,6 @@ export function createExperience({aiClient,onAiSettings,onTitle,onExport,onImpor
  el('exportJourney').onclick=async()=>{try{await onExport?.();el('journeyFeedback').textContent='命簿已导出。请保管好你的旅程文件。';}catch(error){el('journeyFeedback').textContent=error.message;}};
  el('importJourney').onclick=()=>el('journeyFile').click();
  el('journeyFile').onchange=async()=>{const file=el('journeyFile').files[0];if(!file)return;try{await onImport?.(file);el('journeyFeedback').textContent='命簿已导入，当前旅程已更新。';}catch(error){el('journeyFeedback').textContent='导入失败：'+error.message;}finally{el('journeyFile').value='';}};
- async function requireKey(){const s=aiClient.loadSettings();let info;try{info=await aiClient.status(true);}catch{}const local=['local','hybrid-assist'].includes(s.mode);const ok=local?Boolean(info?.local?.runtimeInstalled&&info?.local?.modelInstalled):Boolean(info?.cloud?.configured?.[s.mode]&&s.models?.[s.mode]);if(!ok){el('keyGateReason').textContent=local?'本地 Qwen 尚未就绪；请检查模型安装状态，或主动切换到已配置的云端模式。':'请选择模型，并确认已为当前云端供应商保存 Key。';open('keyGate');}return ok;}
  let introTimer,finishing=false,ready=false;
  document.body.classList.add('video-era');
  const coverVideo=el('menuLoopVideo');
@@ -91,11 +89,18 @@ export function createExperience({aiClient,onAiSettings,onTitle,onExport,onImpor
  const chronicle=createChroniclePlayer({target:el('storyScroll'),status:readStatus,skipButton:el('skipText'),pauseButton:el('pauseText'),latestButton:el('latestText'),
   getSpeed:()=>settings.textSpeed,getReduced:reduced,getPlayerName:()=>el('playerName')?.textContent||'顾长生',onCancel:()=>window.dispatchEvent(new Event('lx:cancel-ai-wait'))});
  async function renderBlocks(blocks,speech,options){await chronicle.render(projectTurnBlocks(blocks,speech),options);}
+ function renderHistory(turns){return chronicle.render(turns.flatMap(turn=>projectTurnBlocks(turn.blocks||[],turn.speech)),{animate:false});}
  function nextEvent(){close('eventLayer');eventShowing=false;const evt=events.shift();if(!evt)return;eventShowing=true;const layer=el('eventLayer');layer.dataset.kind=evt.kind;el('eventTitle').textContent=evt.title;el('eventText').textContent=evt.text;el('eventRune').textContent=({realm:'境',quest:'成',newquest:'契',failedquest:'断',item:'藏',revival:'生',danger:'劫',death:'寂',travel:'山',relationship:'缘',ending:'终'})[evt.kind];el('eventContinue').textContent=['death','ending'].includes(evt.kind)?'返回封面':'继续此世';el('eventContinue').onclick=()=>{if(['death','ending'].includes(evt.kind))onTitle();nextEvent();};audio.sfx(evt.kind);open('eventLayer');}
  function showEvents(before,after){events.push(...detectEvents(before,after));if(!eventShowing)nextEvent();}
  function confirmNew(){open('newConfirm');return new Promise(resolve=>{newResolution=resolve;el('confirmNew').onclick=()=>{newResolution=null;close('newConfirm');resolve(true);};});}
- let cooldownUntil=0;window.addEventListener('lx:cooldown',e=>{cooldownUntil=Date.now()+e.detail.ms;});window.addEventListener('lx:request-state',e=>{if(['idle','deferred','requesting'].includes(e.detail?.phase))cooldownUntil=0;});setInterval(()=>{if(chronicle.isWriting())return;if(cooldownUntil>Date.now())readStatus.textContent='正在等待云端可用额度 · 原话已保留，可停止等待';else if(cooldownUntil){cooldownUntil=0;readStatus.textContent='可以继续落笔';}},500);
+ let showingRequestWait=false;
+ window.addEventListener('lx:request-state',({detail})=>{
+  const waiting=detail?.busy===true&&['queued','quota-wait','cooldown'].includes(detail.phase);
+  if(waiting===showingRequestWait)return;
+  showingRequestWait=waiting;
+  if(!chronicle.isWriting())readStatus.textContent=waiting?'云端正在处理 · 原话已保留':'可以继续落笔';
+ });
  settings.scale=Math.max(100,Math.min(140,Number(settings.scale)||100));sync();apply();syncAudio();boot();if(window.lxNative)applyDisplay();
- return {audio,enter,menu,isTransitioning:()=>transitioning,openSettings,requireKey,renderBlocks,showEvents,confirmNew,pendingSpeech:chronicle.pendingSpeech,isWriting:chronicle.isWriting,
+ return {audio,enter,menu,isTransitioning:()=>transitioning,openSettings,renderBlocks,renderHistory,showEvents,confirmNew,pendingSpeech:chronicle.pendingSpeech,isWriting:chronicle.isWriting,
   clear:()=>{chronicle.clearPending();chronicle.followLatest();},followLatest:chronicle.followLatest,skip:chronicle.skip};
 }

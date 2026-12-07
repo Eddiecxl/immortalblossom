@@ -6,6 +6,7 @@ import { createRpgState, normalizeRpgState, normalizePlayerLife, reconcileCatalo
 import { createAstraWorld, normalizeAstraWorld } from './astra-world.js';
 import { ITEM_TEMPLATES } from './astra-content.js';
 import {normalizeJourneyAi} from './journey-ai.js';
+import { REALITY_INPUT_LIMIT, MAX_EXACT_PLAYER_INPUT_CHARS, readExactPlayerBlock } from './player-turn.js';
 
 export const GAME_SCHEMA_VERSION = 6;
 export const MAX_STATE_CHARS = 2_000_000;
@@ -197,13 +198,20 @@ function safePending(value) {
 function safeTransactionJournal(value) {
   if (!isRecord(value) || value.type !== 'ai-world-turn' || !isRecord(value.turn)) return null;
   const id = cleanId(value.turn.id, 100);
+  const reality = value.turn.reality === true;
+  const exactInput = value.turn.exactInput === true;
+  const inputText = (text, ordinaryLimit) => exactInput ? String(text ?? '').slice(0,MAX_EXACT_PLAYER_INPUT_CHARS + 1) : reality
+    ? String(text ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').trim().slice(0, REALITY_INPUT_LIMIT * 2 + 2_000)
+    : cleanText(text, ordinaryLimit);
   const blocks = Array.isArray(value.turn.blocks) ? value.turn.blocks.slice(0, 8).map((block) => {
+    if (exactInput && block?.type === 'player') return readExactPlayerBlock(block);
     if (!isRecord(block) || !['narr', 'dlg', 'sys'].includes(block.type)) return null;
     const text = cleanText(block.text, 12_000);
     if (!text) return null;
     return block.type === 'dlg'
       ? { type: 'dlg', name: cleanText(block.name, 40) || '身份未知', text }
       : { type: block.type, text,
+        ...(block.type === 'sys' && block.sourceId ? {sourceId:cleanId(block.sourceId,160)} : {}),
         ...(block.type === 'narr' && block.engineOwnedPlayerSpeech && typeof block.exactPlayerSpeech === 'string'
           ? { engineOwnedPlayerSpeech: true, exactPlayerSpeech: cleanText(block.exactPlayerSpeech, 1200) } : {}) };
   }).filter(Boolean) : [];
@@ -213,10 +221,12 @@ function safeTransactionJournal(value) {
     turn: {
       id,
       kind: 'world',
+      ...(reality ? { reality: true } : {}),
+      ...(exactInput ? { exactInput: true } : {}),
       ...(value.turn.phase==='aftermath'?{phase:'aftermath',parentTurnId:cleanText(value.turn.parentTurnId,160)}:{}),
-      userText: cleanText(value.turn.userText, 2_000),
-      speech: cleanText(value.turn.speech, 1200),
-      actionText: cleanText(value.turn.actionText, 1800),
+      userText: inputText(value.turn.userText, 2_000),
+      speech: inputText(value.turn.speech, 1200),
+      actionText: inputText(value.turn.actionText, 1800),
       provider: cleanText(value.turn.provider, 40),
       model: cleanText(value.turn.model, 100),
       blocks,

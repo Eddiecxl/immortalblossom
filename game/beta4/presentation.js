@@ -1,13 +1,20 @@
 import {REALMS,QUESTS} from '../game-data.js';
 import {realmRank,realmLabel} from '../astra-rules.js';
+const isPlayerInput = block => block?.type === 'player' && ['speech','action','reality'].includes(block.inputChannel);
 // Presentation is a projection: never mutate the engine's saved narrative contract.
 export function projectTurnBlocks(blocks = [], speech = '') {
+  const hasExactInput = blocks.some(isPlayerInput);
   const legacy = blocks.find(b=>b?.type==='narr' && /^我说：“[\s\S]+”$/.test(b.text||''));
-  const exact = String(speech || blocks.find(b => b?.exactPlayerSpeech)?.exactPlayerSpeech || legacy?.text.slice(4,-1) || '').trim();
+  const exact = String(speech || blocks.find(b=>isPlayerInput(b)&&b.inputChannel==='speech')?.text ||
+    blocks.find(b=>b?.exactPlayerSpeech)?.exactPlayerSpeech || legacy?.text.slice(4,-1) || '').trim();
   const result = [];
-  if (exact) result.push({type:'dlg',name:'顾长生',text:exact,player:true});
+  if (exact && !hasExactInput) result.push({type:'dlg',name:'顾长生',text:exact,player:true});
   for (const block of blocks) {
     if (!block || block.engineOwnedPlayerSpeech) continue;
+    if (isPlayerInput(block)) {
+      result.push({...block,player:true});
+      continue;
+    }
     let text = String(block.text || '');
     if (exact && block.type === 'narr') {
       // The model can embed the line after arbitrary gestures or expressions.

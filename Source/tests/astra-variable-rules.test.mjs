@@ -14,6 +14,38 @@ import { QUEST_TEMPLATES } from '../../game/astra-content.js';
 const wish = (world, speech) => applyRealityMutation(world, planRealityMutation(world, speech));
 const pill = world => Object.values(world.items).find(item => item.generated && item.name === '破境丹');
 
+test('absolute named-realm laws use a registered realm without changing shared caps or health', () => {
+  const source = createAstraWorld('absolute-known-realm');
+  source.rules.cultivation.globalMaximum = 'qi_refining';
+  source.player.health = 9;
+  const npc = Object.values(source.characters)[0];
+  const originalCultivation = structuredClone(npc.cultivation);
+  const placed = wish(source, '言出法随：让我直接踏入筑基境。');
+  assert.equal(placed.player.cultivation.realm, 'foundation');
+  assert.equal(placed.player.cultivation.level, 1);
+  assert.equal(effectiveRealmCap(placed, placed.player), 'foundation');
+  assert.equal(placed.rules.cultivation.globalMaximum, 'qi_refining');
+  assert.deepEqual(placed.characters[npc.id].cultivation, originalCultivation);
+  assert.equal(placed.player.health, 9);
+  assert.ok(placed.flags.causalDebt > 0);
+  assert.equal(normalizeAstraWorld(JSON.parse(JSON.stringify(placed))).player.cultivation.realm, 'foundation');
+  placed.player.cultivation.level = 4;
+  const unchanged = wish(placed, '言出法随：把我的境界改为筑基');
+  assert.equal(unchanged.player.cultivation.level, 4);
+  assert.equal(unchanged.flags.causalDebt, placed.flags.causalDebt);
+});
+
+test('a named-realm law can compose with known effects but never guesses a new realm or target', () => {
+  const source = createAstraWorld('absolute-known-realm-compound');
+  const world = wish(source, '言出法随：让我立即进入金丹境，然后将我的财富设为50');
+  assert.equal(world.player.cultivation.realm, 'golden_core');
+  assert.equal(world.player.wealth, 50);
+  const npc = Object.values(source.characters)[0];
+  assert.throws(() => planRealityMutation(source, `言出法随：让${npc.name}直接踏入筑基境`));
+  assert.throws(() => planRealityMutation(source, '言出法随：让我直接踏入天地梦境'));
+  assert.throws(() => planRealityMutation(source, '言出法随：让我直接踏入筑基境长出翅膀'));
+});
+
 test('an ordinary cultivation effect is saturated by the current world cap across seeds', () => {
   for (const seed of ['cap-mountain', 'cap-river', 'cap-stars']) {
     let world = createAstraWorld(seed);

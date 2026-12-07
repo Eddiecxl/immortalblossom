@@ -40,12 +40,14 @@ export async function runAstraAftermath({source,settings={},aiClient,transcriptS
   }else{await transcriptStore.appendTurn(state.journeyId,turn);state=migrateGameState(committed,mode);}
   return {ok:true,state,blocks:turn.blocks,turn,effectCommitted:true};
  }catch(error){
+  if(signal?.aborted)return {ok:false,state,blocks:[],effectCommitted:true,code:'AI_CANCELLED',
+   error:'后续回应已停止，刚才的变化已保存。',historyPending:Boolean(state.transactionJournal)};
   try{const latest=stateStore?.loadAuto?.(mode);if(stateStore?.loadAuto&&(!latest||latest.journeyId!==state.journeyId||latest.revision!==state.revision))
     return {ok:false,state,blocks:[],effectCommitted:true,code:'AFTERMATH_STALE',stale:true,currentState:latest,error:'命簿已有更新，这段旧回应不会覆盖新进度。'};
   }catch{/* Preserve the existing journal on a temporary storage read failure. */}
   if((error.code==='AI_NARRATIVE_INVALID'||error.terminalJob)&&state.astraWorld?.flags?.pendingAftermath&&!state.transactionJournal){
    const next=structuredClone(state);next.astraWorld.flags.pendingAftermath.generation++;
-   try{state=stateStore?.saveAutoIfJourney?await stateStore.saveAutoIfJourney(mode,next,state.journeyId,state.revision):next;}catch{
+   try{onProgress('saving');state=stateStore?.saveAutoIfJourney?await stateStore.saveAutoIfJourney(mode,next,state.journeyId,state.revision):next;}catch{
     let currentState;try{currentState=stateStore?.loadAuto?.(mode);}catch{/* Storage may still be unavailable. */}
     return {ok:false,state,blocks:[],effectCommitted:true,stale:true,currentState,code:'AFTERMATH_STALE'};
    }

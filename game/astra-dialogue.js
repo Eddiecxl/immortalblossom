@@ -10,7 +10,7 @@ export function dialogueFrame(packet,{aftermath=false}={}){
   location:pick(packet.location,['id','name','destroyed']),player:pick(packet.player,['id','name','health','maxHealth','cultivation','locationId','wealth','inventory','travel','invincible']),
   knownLocations:(packet.nearbyLocations||[]).map(loc=>pick(loc,['id','name','destroyed'])),
   conversation:{...pick(packet.conversation,['targetId','targetName','firstContact','absentName','presentAtStart']),knownFacts:(packet.conversation?.knownFacts||[]).slice(0,2).map(f=>pick(f,['kind','summary']))},
-  presentNpcs:(packet.presentNpcs||[]).map(n=>({...pick(n,['id','name','gender','personality','occupation','alive','locationId','homeId','travel','cultivation','physicalCondition','wealth','inventory','currentGoals','relationships']),memories:(n.memories||[]).slice(0,2).map(m=>typeof m==='string'?m:pick(m,['summary','source','confidence','beliefEvidence','minute'])),allowedSecrets:n.allowedSecrets||[]})),
+  presentNpcs:(packet.presentNpcs||[]).map(n=>({...pick(n,['id','name','gender','personality','voiceCue','occupation','alive','locationId','homeId','travel','cultivation','physicalCondition','wealth','inventory','currentGoals','relationships']),memories:(n.memories||[]).slice(0,2).map(m=>typeof m==='string'?m:pick(m,['summary','source','confidence','beliefEvidence','minute'])),allowedSecrets:n.allowedSecrets||[]})),
   departingNpcs:packet.departingNpcs||[],items:(packet.items||[]).map(i=>pick(i,['id','name','quantity','ownerId','effects','description','lastTransfer'])),activeQuests:(packet.activeQuests||[]).map(q=>pick(q,['id','title','giverId','targetLocationId','state','summary','condition','deadline','requiredCommitmentIds'])),simulationFacts:packet.simulationFacts||{},
   recentTurns:(packet.recentTurns||[]).slice(-3).map(t=>({userText:t.userText,blocks:(t.blocks||t.dialogue||[]).filter(b=>['dlg','sys','narr'].includes(b.type)&&!b.engineOwnedPlayerSpeech&&!/^我说：[“「]/u.test(b.text||'')).slice(-3).map(b=>pick(b,['type','name','text']))})),
   numericFacts:packet.numericFacts||[],
@@ -19,6 +19,7 @@ export function dialogueFrame(packet,{aftermath=false}={}){
   pacing:{mode:'conversation',listenerId:focus||null,rule:'短对白先回答当下问题。允许闲聊、停顿、休息；不重复旧威胁，不强推任务。实际到期事件仍发生。'},
   dueEvents:packet.dueEvents||[],turnStart:packet.turnStart};
  if(packet.recentExperiences?.length)frame.recentExperiences=packet.recentExperiences;
+ if(packet.companionVoice)frame.companionVoice=packet.companionVoice;
  if(aftermath)frame.pacing={mode:'aftermath',rule:'承接已完成动作的真实余波，人物现在回应，不重新执行命令，不替玩家选择。'};
  if(aftermath)Object.assign(frame,{settledAction:packet.settledAction,realityApplied:packet.realityApplied,settledImpact:packet.settledImpact,turnStart:packet.turnStart,narrativeContinuity:packet.narrativeContinuity});
  if(!aftermath&&(packet.recentImpacts||[]).some(row=>packet.minute-Number(row.atMinute||0)<=5))return null;

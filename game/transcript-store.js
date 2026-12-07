@@ -1,5 +1,7 @@
+import { REALITY_INPUT_LIMIT, MAX_EXACT_PLAYER_INPUT_CHARS, readExactPlayerBlock } from './player-turn.js';
+
 const DATABASE_NAME = 'luoying-xiantu-v3';
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const STORE_NAME = 'turns';
 const MAX_TURN_BYTES = 100_000;
 const MAX_IMPORT_BYTES = 60 * 1024 * 1024;
@@ -18,6 +20,7 @@ function sanitizeBlock(block) {
   const text = cleanText(block.text, 12_000);
   if (!type || !text) return null;
   if (type === 'dlg') return { type, name: cleanText(block.name, 40) || '无名之人', text };
+  if (type === 'sys' && block.sourceId) return {type,text,sourceId:cleanId(block.sourceId,160)};
   return { type, text, ...(block.engineOwnedPlayerSpeech && block.exactPlayerSpeech ? {
     engineOwnedPlayerSpeech:true, exactPlayerSpeech:cleanText(block.exactPlayerSpeech,1200)
   } : {}) };
@@ -25,24 +28,34 @@ function sanitizeBlock(block) {
 
 function sanitizeTurn(turn) {
   if (!turn || typeof turn !== 'object') throw new Error('记录格式无效。');
-  if (jsonSize(turn) > MAX_TURN_BYTES) throw new Error('单回合记录过大。');
+  const reality = turn.kind === 'world' && turn.reality === true;
+  const exactInput = turn.kind === 'world' && turn.exactInput === true;
+  const maxBytes = exactInput ? MAX_TURN_BYTES + MAX_EXACT_PLAYER_INPUT_CHARS * 9
+    : reality ? MAX_TURN_BYTES + REALITY_INPUT_LIMIT * 12 : MAX_TURN_BYTES;
+  const inputLimit = reality ? REALITY_INPUT_LIMIT * 2 + 2_000 : 2_000;
+  if (jsonSize(turn) > maxBytes) throw new Error('单回合记录过大。');
   const id = cleanId(turn.id);
   if (!id) throw new Error('记录缺少回合编号。');
-  const blocks = Array.isArray(turn.blocks) ? turn.blocks.map(sanitizeBlock).filter(Boolean).slice(0, 100) : [];
+  const blocks = Array.isArray(turn.blocks) ? turn.blocks.map(block =>
+    exactInput && block?.type==='player' ? readExactPlayerBlock(block) : sanitizeBlock(block)).filter(Boolean).slice(0,100) : [];
   if (!blocks.length) throw new Error('记录缺少有效内容。');
   const output = {
     id,
     kind: ['world', 'system'].includes(turn.kind) ? turn.kind : 'world',
+    ...(reality ? { reality: true } : {}),
+    ...(exactInput ? { exactInput: true } : {}),
     blocks
   };
-  const userText = cleanText(turn.userText ?? turn.input, 2_000);
+  const inputText = (value,limit) => exactInput
+    ? String(value ?? '').slice(0,MAX_EXACT_PLAYER_INPUT_CHARS + 1) : cleanText(value,limit);
+  const userText = inputText(turn.userText ?? turn.input, inputLimit);
   const provider = cleanText(turn.provider, 40);
   const model = cleanText(turn.model, 100);
   const createdAt = cleanText(turn.createdAt, 40);
   if (userText) output.userText = userText;
   if(turn.phase==='aftermath'){output.phase='aftermath';output.parentTurnId=cleanId(turn.parentTurnId);}
-  if (turn.speech) output.speech = cleanText(turn.speech,1200);
-  if (turn.actionText) output.actionText = cleanText(turn.actionText,1800);
+  if (turn.speech) output.speech = inputText(turn.speech,reality ? inputLimit : 1200);
+  if (turn.actionText) output.actionText = inputText(turn.actionText,reality ? inputLimit : 1800);
   if (turn.summary) output.summary = cleanText(turn.summary, 240);
   if (Number.isFinite(Number(turn.importance))) output.importance = Math.max(0, Math.min(5, Number(turn.importance)));
   if (turn.cloudAssist) output.cloudAssist = true;
@@ -55,7 +68,7 @@ function sanitizeTurn(turn) {
   if (createdAt) output.createdAt = createdAt;
   const fingerprint = cleanText(turn.fingerprint, 1_000);
   if (fingerprint) output.fingerprint = fingerprint;
-  if (jsonSize(output) > MAX_TURN_BYTES) throw new Error('单回合记录过大。');
+  if (jsonSize(output) > maxBytes) throw new Error('单回合记录过大。');
   return output;
 }
 
@@ -88,8 +101,11 @@ function createMemoryAdapter(memory) {
       memory.delete(`${cleanJourneyId}:${cleanTurnId}`);
     },
     async recentTurns(journeyId, limit = 12) {
-      const all = await this.allTurns(journeyId);
-      return all.slice(-Math.max(0, Math.min(100, Number(limit) || 0)));
+      const count = Math.max(0, Math.min(100, Math.trunc(Number(limit)||0)));
+      if (!count) return [];
+      const cleanJourneyId = cleanId(journeyId);
+      return [...memory.values()].filter(turn => turn.journeyId===cleanJourneyId)
+        .sort((left,right)=>left.order-right.order).slice(-count).map(publicTurn);
     },
     async allTurns(journeyId) {
       const cleanJourneyId = cleanId(journeyId);
@@ -139,6 +155,7 @@ function openDatabase(indexedDB) {
         ? request.transaction.objectStore(STORE_NAME)
         : database.createObjectStore(STORE_NAME, { keyPath: 'key' });
       if (!store.indexNames.contains('journeyId')) store.createIndex('journeyId', 'journeyId', { unique: false });
+      if (!store.indexNames.contains('journeyOrder')) store.createIndex('journeyOrder', ['journeyId','order'], { unique:false });
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('无法打开游戏记录数据库。'));
@@ -181,8 +198,28 @@ function createIndexedDbAdapter(indexedDB) {
       database.close();
     },
     async recentTurns(journeyId, limit = 12) {
-      const all = await this.allTurns(journeyId);
-      return all.slice(-Math.max(0, Math.min(100, Number(limit) || 0)));
+      const count = Math.max(0, Math.min(100, Math.trunc(Number(limit)||0)));
+      if (!count) return [];
+      const cleanJourneyId = cleanId(journeyId);
+      const range = globalThis.IDBKeyRange?.bound([cleanJourneyId,Number.MIN_SAFE_INTEGER],[cleanJourneyId,Number.MAX_SAFE_INTEGER]);
+      if (!range) return (await recordsForJourney(journeyId)).slice(-count).map(publicTurn);
+      const database = await openDatabase(indexedDB);
+      try {
+        const transaction = database.transaction(STORE_NAME,'readonly');
+        const request = transaction.objectStore(STORE_NAME).index('journeyOrder').openCursor(range,'prev');
+        const recent = [];
+        await new Promise((resolve,reject)=>{
+          request.onsuccess=()=>{
+            const cursor=request.result;
+            if (!cursor) return resolve();
+            recent.push(publicTurn(cursor.value));
+            if (recent.length===count) return resolve();
+            cursor.continue();
+          };
+          request.onerror=()=>reject(request.error || new Error('无法读取最近行记。'));
+        });
+        return recent.reverse();
+      } finally { database.close(); }
     },
     async allTurns(journeyId) {
       return (await recordsForJourney(journeyId)).map(publicTurn);

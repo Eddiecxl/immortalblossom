@@ -35,3 +35,24 @@ test('Qwen3 local prompt disables unbounded thinking without changing non-Qwen r
   const other = buildAstraLocalMessages(packet, [], 'other.gguf');
   assert.doesNotMatch(other[1].content, /\/no_think/u);
 });
+
+test('the local fast writer keeps the entire quick frame and omits unused long-scene context', () => {
+  const quick = {
+    playerTurn: packet.playerTurn,
+    conversation: packet.conversation,
+    presentNpcs: [{ id: 'lin', name: '林小满', voiceCue: '当前愿意信任我', memories: [{ summary: '亲眼见过赤瓷铃' }] }],
+    simulationFacts: { commitments: [{ id: 'offer:bell', itemId: 'actual-bell', fromId: 'lin', toId: 'player', state: 'pending' }] },
+    companionVoice: { trigger: '林小满等候主角回应' }
+  };
+  const events = [{ id: 'heard-bell', summary: '铃声刚刚停下。' }];
+  const quickMessages = buildAstraLocalMessages(packet, events, 'Qwen3', ['对象必须真实在场'], { quick });
+  const fullMessages = buildAstraLocalMessages(packet, events, 'Qwen3');
+  const [, user] = quickMessages;
+
+  assert.deepEqual(JSON.parse(user.content.split('\n')[0].replace(/^引擎事实：/u, '')), quick);
+  assert.match(user.content, /铃声刚刚停下/u);
+  assert.match(user.content, /对象必须真实在场/u);
+  assert.match(user.content, /\/no_think\s*$/u);
+  assert.doesNotMatch(user.content, /院门有人敲门|医者寻人帮忙/u);
+  assert.ok(quickMessages.map(row => row.content).join('').length < fullMessages.map(row => row.content).join('').length / 2);
+});

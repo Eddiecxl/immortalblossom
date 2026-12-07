@@ -13,6 +13,7 @@ import { validateAstraNarration,preparePlayableNarration } from './astra-validat
 import {dialogueFrame,DIALOGUE_OPERATIONS}from './astra-dialogue.js';
 import { validateAstraConversation } from './astra-interaction.js';
 import {SCENE_CHOICES_PROMPT}from './astra-choices.js';
+import {GAMEPLAY_AUTHOR_TIMEOUT_MS} from './beta4/request-gate.js';
 
 const reactions = new Set(['social.observe', 'commitment.offer', 'commitment.respond', 'quest.create', 'quest.respond','story.propose','story.respond']);
 const short = value => String(value || '').replace(/[\u0000-\u001f]/gu, ' ').slice(0, 240);
@@ -65,9 +66,13 @@ export async function narrateSettledScene({ sourceWorld, world, state, input, se
   ];
   if(compact)messages[0].content='刚才的行动已经由Engine完成并保存。只写紧接着的余波：实际在场人物现在就回应，或出现我可观察的现场变化，不能只复述动作。2至4个短blocks，顺序可narr/dlg/sys/dlg；sys只在左侧按这一步显示，不替NPC说话。原命令不是要再次执行的动作，不再施法、收费、移动或推进时间。停在玩家可接话或选择之处，不代替玩家答应、躲避或出发。返回完整JSON {"blocks":[{"type":"dlg","name":"真实人物名","text":"人物反应"}],"worldPlan":{"operations":[]}}。'+DIALOGUE_OPERATIONS+'\n仅允许social.observe、commitment、quest、story反应操作，其他效果已执行，不能重复。\n'+ROLEPLAY_INTERPLAY_RULES+'\n最新命簿优先于旧对白：不制造未发生的生死、移动、物品交付或同意。不替主角决定，说话只写人物原话，旁白用我。数值只留在面板。系统回应已发生的上一拍，不提前透露后续。';
   messages[0].content+='\n'+SCENE_CHOICES_PROMPT;
+  const authorBudget=settings.mode==='local'&&settings.autoAftermath?180000:GAMEPLAY_AUTHOR_TIMEOUT_MS;
+  const deadline=settings.exactPlayerInput===true?Date.now()+authorBudget:null;
   let raw = '', errors = [], truncated = false;
   for (let attempt = 0; attempt < 2; attempt++) {
     cancelled(signal);
+    const foregroundMs=deadline===null?null:deadline-Date.now();
+    if(foregroundMs!==null&&foregroundMs<=0)throw Object.assign(Error('人物回应本次未能及时生成。'),{code:'AI_TIMEOUT'});
     const requestMessages = attempt ? [...messages,
       ...(raw && !truncated ? [{ role: 'assistant', content: raw.slice(0, 10000) }] : []),
       { role: 'user', content: '上一候选未通过：' + errors.join('；') +
@@ -76,7 +81,8 @@ export async function narrateSettledScene({ sourceWorld, world, state, input, se
     try {
       raw = await aiClient.narrate(settings, { requestType: attempt ? 'repair' : 'world',
         transactionId: `${transactionId}:settled-scene:${attempt}`, messages: requestMessages,
-        maxTokens: truncated ? 1200 : compact ? 850 : 1100, signal, protectBudget: true });
+        maxTokens: truncated ? 1200 : compact ? 850 : 1100, signal, protectBudget: true,
+        ...(foregroundMs===null?{}:{foregroundMs}) });
     } catch (error) {
       if (['AI_INVALID_JSON', 'AI_OUTPUT_TRUNCATED', 'json_validate_failed'].includes(error?.code) || error instanceof SyntaxError) {
         truncated = error.code === 'AI_OUTPUT_TRUNCATED';

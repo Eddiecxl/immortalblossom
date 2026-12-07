@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createAiTurnRunner } from '../../game/ai-turn.js';
+import { createMainStoryState } from '../../game/astra-main-story.js';
+import { createTranscriptStore } from '../../game/transcript-store.js';
 import { createAstraWorld } from '../../game/astra-world.js';
 import { planRealityMutation, applyRealityMutation, killNpc } from '../../game/astra-reality.js';
 
@@ -29,6 +32,66 @@ test('invincibility and NPC death are persistent Engine facts', () => {
   const dead = applyRealityMutation(invincible, planRealityMutation(invincible, '言出法随：让赵天霸死去'));
   assert.equal(Object.values(dead.characters).find(npc => npc.name === '赵天霸').alive, false);
   assert.ok(dead.history.some(event => event.type === 'reality_mutation'));
+});
+
+test('a multiline chain of known laws uses one receipt, preserves order and charges once', () => {
+  const source = createAstraWorld('wish-compound');
+  source.player.health = 13;
+  source.player.wealth = 30;
+  const request = '将我的财富增加10；接着将我的气血设为130。\n再将我的财富增加10，然后将我的安全设为250';
+  const plan = planRealityMutation(source, `言出法随：${request}`);
+  const result = applyRealityMutation(source, plan);
+  assert.equal(result.player.wealth, 50);
+  assert.equal(result.player.health, 130);
+  assert.ok(result.player.maxHealth >= 130);
+  assert.equal(result.player.safety, 250);
+  const receipts = result.history.filter(event => event.type === 'reality_mutation');
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].request, request);
+  assert.equal(new Set(receipts[0].effects.map(effect => effect.id)).size, 4);
+  assert.equal(receipts[0].cost, receipts[0].effects.reduce((total, effect) => total + effect.cost, 0));
+  assert.equal(result.flags.causalDebt, receipts[0].cost);
+  assert.deepEqual(applyRealityMutation(result, plan), result);
+  assert.equal(source.player.wealth, 30);
+});
+
+test('unrecognized trailing clauses require a full semantic plan, even without punctuation', () => {
+  const source = createAstraWorld('wish-unrecognized-clause');
+  for (const request of [
+    '恢复我的身体再给时间长一双蓝色翅膀',
+    '将我的财富设为500；接着将我的气血设为900并长出翅膀',
+    '将我的财富设为500并向我解释这个世界'
+  ]) {
+    assert.throws(() => planRealityMutation(source, `言出法随：${request}`), { code: 'REALITY_SEMANTIC_REQUIRED' }, request);
+  }
+});
+
+test('a later compound effect that cannot settle leaves its earlier effects and cost unapplied', () => {
+  const source = createAstraWorld('wish-compound-overflow');
+  source.player.wealth = 30;
+  const plan = planRealityMutation(source, '言出法随：将我的财富增加10，然后将我的财富增加9007199254740991');
+  const before = structuredClone(source);
+  assert.throws(() => applyRealityMutation(source, plan), /整数范围/u);
+  assert.deepEqual(source, before);
+});
+
+test('a multiline chain of known effects commits as one game turn without cloud planning', async () => {
+  const state = createMainStoryState('顾长生', () => 'wish-compound-turn');
+  const transcriptStore = createTranscriptStore({ memory: new Map() });
+  let requests = 0;
+  const runner = createAiTurnRunner({ transcriptStore, aiClient: { narrate: async () => { requests++; } } });
+  const action = ['言出法随：让我无敌！', ...Array(12).fill('再将我的财富增加10；'), '然后将我的气血设为250'].join('\n');
+  const result = await runner.runWorld({ state, input: { action, invocation: true },
+    settings: { mode: 'groq', renderSettledScenes: false } });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.state.astraWorld.player.invincible, true);
+  assert.equal(result.state.astraWorld.player.wealth, state.astraWorld.player.wealth + 120);
+  assert.equal(result.state.astraWorld.player.health, 250);
+  assert.equal(result.state.astraWorld.flags.realityInvocations, 1);
+  assert.equal(result.state.astraWorld.minute, state.astraWorld.minute + 1);
+  assert.equal(requests, 0);
+  const turns = await transcriptStore.allTurns(state.journeyId);
+  assert.deepEqual(turns.map(turn => turn.actionText), [action]);
 });
 
 test('sect erasure changes factions, places and dependent quests', () => {
